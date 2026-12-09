@@ -7,8 +7,12 @@
 
 import { DurableObject } from "cloudflare:workers";
 import APP_HTML from "./app.html";
+import { writeWithAI, isClaudeModel, CLAUDE_DEFAULT_MODEL, PROVIDERS } from "./ia.js";
+import { brakeProblems, hasLink, stripBareDomains } from "./frenos.js";
+import { summarizeCloses, terminalTweet, terminalFacts, statsFromFacts, promoFacts, PROMO_ANGLES, SL_PROMPT_RULES } from "./plantillas.js";
+import { sendHeartbeat } from "./latido.js";
 
-const VERSION = "10.2.0";
+const VERSION = "10.3.0";
 const TICK_MS = 60000;
 const X_URL_LENGTH = 23; // X cuenta cualquier enlace como 23 caracteres
 
@@ -70,7 +74,9 @@ const COMMON_DEFAULTS = {
   costPerTweetEur: 0.016,
   costPerLinkTweetEur: 0.21,
   rssUrl: "https://noticierovoid.com/rss.xml",
-  model: "@cf/zai-org/glm-4.7-flash",
+  aiProvider: "workers-ai",    // quién escribe: "workers-ai" o "claude" (si Claude falla, escribe Workers AI)
+  claudeModel: CLAUDE_DEFAULT_MODEL,
+  model: "@cf/zai-org/glm-4.7-flash",   // modelo de Workers AI (también el de la vuelta cuando Claude falla)
   timezone: "Europe/Madrid",
   xUsername: null
 };
@@ -93,7 +99,7 @@ const BOTS = {
     prefix: "stayliquid:",
     env: { key: "SL_X_CONSUMER_KEY", secret: "SL_X_CONSUMER_SECRET", token: "SL_X_ACCESS_TOKEN", tokenSecret: "SL_X_ACCESS_TOKEN_SECRET" },
     topics: {
-      trades: { label: "Buenas operaciones del bot", emoji: "🏆" },
+      trades: { label: "Terminal en vivo (ganancias y pérdidas)", emoji: "📊" },
       memecoins: { label: "Noticias de memecoins", emoji: "🐸" },
       crypto: { label: "Noticias cripto", emoji: "🪙" },
       promo: { label: "Promoción de StayLiquid", emoji: "📣" }
@@ -102,12 +108,12 @@ const BOTS = {
       ...COMMON_DEFAULTS,
       monthlyBudgetEur: 10,
       minMinutesBetween: 60,
+      aiProvider: "claude",
       topicPlan: { trades: 3, memecoins: 2, crypto: 2, promo: 1 },
       appUrl: "https://stayliquid.tech",
       historyUrl: "https://stayliquid.tech/api/copy/history",
-      minTradePct: 15,           // solo tuitea operaciones cerradas con al menos este % de ganancia
-      minTradeSol: 0.2,          // y con una compra de al menos esto (evita cierres sin coste real)
-      tradesAlwaysLink: true     // los tweets de ganancias llevan siempre el enlace a stayliquid.tech
+      terminalHours: 24,         // el tweet del terminal resume las operaciones cerradas en estas horas
+      minTradeSol: 0.2           // cuenta las operaciones con una compra de al menos esto (ganen o pierdan)
     }
   }
 };
@@ -368,8 +374,11 @@ async function route(request, url, env, bot) {
 
   if (path === "/api/test-ai") {
     const cfg = await getConfig(env, bot);
-    const text = await askAI(env, cfg.model, "Reply only with this sentence: The AI is working.", 1000);
-    return json({ ok: true, model: cfg.model, text });
+    const out = await writeWithAI({ env, cfg, prompt: "Reply only with this sentence: The AI is working.", maxTokens: 1000 })
+      .catch(error => { throw new UserError(`La IA no responde: ${error.message || error}`); });
+    if (out.fallback) await log(env, bot, "warn", `Claude no escribió (${out.fallback}); respondió Workers AI.`);
+    const model = out.provider === "claude" ? cfg.claudeModel : cfg.model;
+    return json({ ok: true, provider: out.provider, model, fallback: out.fallback, text: `${out.text} (${model})` });
   }
 
   const match = path.match(/^\/api\/tweets\/(\d+)\/(edit|mode|publish|retry|delete|rewrite)$/);
@@ -460,7 +469,7 @@ async function getState(env, bot) {
     clock: await tickerStatus(env),
     xAccount: creds.account,
     xApp: creds.app,
-    secrets: { x: creds.missing, ai: Boolean(env.AI) },
+    secrets: { x: creds.missing, ai: Boolean(env.AI), claude: Boolean(env.ANTHROPIC_API_KEY), heartbeat: Boolean(env.HEARTBEAT_URL) },
     topics: Object.fromEntries(Object.entries(BOTS[bot].topics).map(([k, t]) => [k, { label: t.label, emoji: t.emoji }])),
     prepared: countByTopic(bot, rows.filter(t => t.mode === cfg.newTweetsMode)),
     auto: rows.filter(t => t.mode === "auto"),
@@ -606,6 +615,17 @@ async function publishTweet(env, tweet, { manual }) {
   }
   checkLength(tweet.text);
 
+  // Frenos de StayLiquid (regla 4): también para los tweets que ya estaban en la cola antes de este cambio.
+  if (bot === "stayliquid") {
+    const problems = brakeProblems(tweet.text);
+    if (problems.length) {
+      const message = `No se publica: ${problems.join("; ")}. Edítalo o bórralo.`;
+      await env.DB.prepare("UPDATE tweets SET status='error', error=? WHERE id=? AND status IN ('pending','error')").bind(message, tweet.id).run();
+      await log(env, bot, "warn", `Tweet #${tweet.id}: ${message}`);
+      throw new UserError(message);
+    }
+  }
+
   const cost = tweet.has_link ? cfg.costPerLinkTweetEur : cfg.costPerTweetEur;
   const stats = await getStats(env, bot, cfg, new Date());
   if (stats.spentMonth + cost > cfg.monthlyBudgetEur) {
@@ -627,6 +647,11 @@ async function publishTweet(env, tweet, { manual }) {
       "UPDATE tweets SET status='published', x_post_id=?, published_at=?, cost_eur=?, error=NULL WHERE id=?"
     ).bind(xId, new Date().toISOString(), cost, tweet.id).run();
     await log(env, bot, "ok", `Tweet #${tweet.id} publicado en X${manual ? " (a mano)" : " (automático)"}.`);
+    // Latido a Better Stack: si deja de llegar, alguien se entera de que el bot no publica. Nunca rompe la publicación.
+    const beat = await sendHeartbeat(env);
+    if (env.HEARTBEAT_URL && !beat.sent) {
+      await log(env, bot, "warn", `El latido de Better Stack no salió (${beat.reason || `HTTP ${beat.status}`}).`).catch(() => {});
+    }
     return { xPostId: xId };
   } catch (error) {
     const message = error.message || String(error);
@@ -828,7 +853,7 @@ async function collectMaterial(env, bot, cfg, topicFilter) {
     }
     if (wants("trades")) {
       try {
-        items.push(...await fetchWinningTrades(env, bot, cfg));
+        items.push(...await fetchTerminalSummary(env, bot, cfg));
       } catch (error) {
         await log(env, bot, "warn", `No se pudieron leer las operaciones de stayliquid.tech: ${error.message || error}`);
       }
@@ -839,33 +864,27 @@ async function collectMaterial(env, bot, cfg, topicFilter) {
   return topicFilter ? items.filter(i => i.topic === topicFilter) : items;
 }
 
-// Operaciones cerradas con ganancia del bot de StayLiquid (historial público de stayliquid.tech).
-async function fetchWinningTrades(env, bot, cfg) {
+// El terminal en vivo: resumen de las operaciones cerradas del bot, ganen o pierdan (historial público de
+// stayliquid.tech). Uno nuevo cada vez que se cierra una operación; el texto es una plantilla fija (plantillas.js),
+// sin IA, para que cada cifra salga tal cual, con su fuente y diciendo que es bruta.
+async function fetchTerminalSummary(env, bot, cfg) {
   const history = await fetchStayLiquidHistory(cfg);
-  const closes = computeCloses(history.items || []);
-  const since = Date.now() - cfg.maxArticleAgeHours * 3600000;
-  const wins = closes
-    .filter(c => c.closeAt >= since && c.cost >= cfg.minTradeSol && c.pct >= cfg.minTradePct && c.pct < 5000)
-    .sort((a, b) => b.closeAt - a.closeAt);
-  if (!wins.length) return [];
-
-  const keys = wins.map(c => `stayliquid:trade:${c.sig}`);
-  const used = await usedKeys(env, bot, keys);
-  return wins.filter(c => !used.has(`stayliquid:trade:${c.sig}`)).map(c => ({
+  const stats = summarizeCloses(computeCloses(history.items || []), {
+    now: Date.now(), windowHours: Number(cfg.terminalHours) || 24, minSol: Number(cfg.minTradeSol) || 0
+  });
+  if (!stats) return [];
+  const key = `stayliquid:terminal:${stats.lastSig}`;
+  if ((await usedKeys(env, bot, [key])).has(key)) return [];
+  return [{
     topic: "trades",
-    key: `stayliquid:trade:${c.sig}`,
-    url: cfg.appUrl,
-    alwaysLink: Boolean(cfg.tradesAlwaysLink),
-    title: `StayLiquid bot closed a +${c.pct.toFixed(1)}% trade`,
+    key,
+    url: cfg.appUrl,                 // el enlace es la fuente: el historial público está en la web
+    alwaysLink: true,
+    title: `StayLiquid live terminal: ${stats.n} closed trades in ${stats.windowHours}h`,
     description: "",
-    facts: [
-      `Profit: +${c.profit.toFixed(3)} SOL (+${c.pct.toFixed(1)}%)`,
-      `Entry: ${c.cost.toFixed(3)} SOL, exit: ${c.proceeds.toFixed(3)} SOL`,
-      `Time in the trade: ${formatDuration(c.closeAt - c.openAt)}`,
-      "Asset: a Solana memecoin",
-      "Anyone can copy the StayLiquid bot live on the StayLiquid website, signing each trade in their own wallet"
-    ]
-  }));
+    facts: terminalFacts(stats),
+    stats
+  }];
 }
 
 async function fetchStayLiquidHistory(cfg) {
@@ -907,43 +926,20 @@ export function computeCloses(items) {
   return closes;
 }
 
-// Tweets de promoción: hechos de la app y estadísticas en vivo. Siempre llevan enlace a la web.
+// Tweets de promoción: hechos de la app, sin cifras de ganancias (plantillas.js). Siempre llevan enlace a la web.
 async function promoItems(env, bot, cfg) {
-  // Solo cifras de operaciones concretas (coinciden con la web); los totales los calcula la web a su manera.
-  let live = "";
-  try {
-    const since = Date.now() - 7 * 86400000;
-    const best = computeCloses((await fetchStayLiquidHistory(cfg)).items || [])
-      .filter(c => c.closeAt >= since && c.cost >= cfg.minTradeSol && c.pct < 5000)
-      .sort((a, b) => b.pct - a.pct)[0];
-    if (best && best.pct > 0) live = `Best trade of the bot this week: +${best.pct.toFixed(1)}% (+${best.profit.toFixed(3)} SOL) in ${formatDuration(best.closeAt - best.openAt)}.`;
-  } catch {}
   const recent = await env.DB.prepare(
     "SELECT text FROM tweets WHERE bot=? AND topic='promo' ORDER BY id DESC LIMIT 5"
   ).bind(bot).all();
-  const angles = [
-    "Explain what StayLiquid is in one punchy line and invite people to watch the bot trade live.",
-    "Highlight that it is non-custodial: you copy each trade signing it in your own wallet; StayLiquid never holds your funds.",
-    "Use the best trade of the week to show what the bot can do (only the given numbers).",
-    "Mention the live terminal: every buy and sell of the bot appears on-chain in real time, fully transparent.",
-    "Invite memecoin traders on Solana to follow the bot on StayLiquid and copy it with their own limits (stop loss, take profit)."
-  ];
-  return angles.map((angle, i) => ({
+  const previous = (recent.results || []).map(r => r.text);
+  return PROMO_ANGLES.map((angle, i) => ({
     topic: "promo",
     key: `stayliquid:promo:${Date.now()}:${i}`,
     url: cfg.appUrl,
     alwaysLink: true,
     title: "StayLiquid promo",
     description: "",
-    facts: [
-      "StayLiquid is a copy-trading bot for Solana memecoins.",
-      "You follow the bot's trades live on the StayLiquid website and copy each one by signing it in your own wallet.",
-      "Non-custodial: StayLiquid never signs for you and never holds your funds.",
-      "Live terminal with every on-chain buy and sell, stats, win rate and PnL.",
-      live,
-      `Angle for this tweet: ${angle}`,
-      recent.results?.length ? `Do NOT repeat these previous promo tweets: ${recent.results.map(r => r.text).join(" || ").slice(0, 900)}` : ""
-    ].filter(Boolean)
+    facts: promoFacts({ angle, recent: previous })
   }));
 }
 
@@ -983,11 +979,12 @@ async function generateBatch(env, bot, count, mode, { fromCron = false, topic = 
 
     const created = [];
     const failures = [];
+    const fallbacks = new Set();   // por qué no escribió Claude, si el bot estaba en Claude
 
     for (const item of selected) {
       try {
         const withLink = item.alwaysLink || await nextNeedsLink(env, bot, cfg);
-        const text = await writeTweet(env, bot, cfg, item, withLink);
+        const text = await writeTweet(env, bot, cfg, item, withLink, fallbacks);
         const id = await insertTweet(env, bot, {
           text, mode, articleUrl: item.key, articleTitle: item.title,
           articleSummary: item.facts ? item.facts.join("\n") : item.description,
@@ -1001,6 +998,7 @@ async function generateBatch(env, bot, count, mode, { fromCron = false, topic = 
       }
     }
 
+    if (fallbacks.size) await log(env, bot, "warn", `Claude no escribió (${[...fallbacks].join("; ")}): se usó Workers AI.`);
     if (created.length) await log(env, bot, "ok", `${created.length} tweets nuevos creados como ${modeName(mode)}.`);
     if (failures.length) await log(env, bot, "error", `La IA falló en ${failures.length}: ${failures.join(" | ").slice(0, 900)}`);
     if (!created.length) throw new UserError("La IA no pudo redactar ningún tweet. Mira la pestaña Actividad.");
@@ -1020,7 +1018,14 @@ async function rewriteTweet(env, bot, cfg, tweet) {
     description: isNews ? (tweet.article_summary || "") : "",
     facts: isNews ? null : String(tweet.article_summary || "").split("\n").filter(Boolean)
   };
-  const text = await writeTweet(env, bot, cfg, item, Boolean(tweet.has_link));
+  if (bot === "stayliquid" && tweet.topic === "trades") {
+    // El terminal es una plantilla fija: se rehace con sus cifras guardadas (por ejemplo, en el otro idioma).
+    item.stats = statsFromFacts(tweet.article_summary);
+    if (!item.stats) throw new UserError("Este tweet de operaciones es de antes de las plantillas del terminal: bórralo o edítalo a mano.");
+  }
+  const fallbacks = new Set();
+  const text = await writeTweet(env, bot, cfg, item, Boolean(tweet.has_link), fallbacks);
+  if (fallbacks.size) await log(env, bot, "warn", `Claude no escribió (${[...fallbacks].join("; ")}): se usó Workers AI.`);
   await env.DB.prepare("UPDATE tweets SET text=?, has_link=? WHERE id=?")
     .bind(text, hasLink(text) ? 1 : 0, tweet.id).run();
 }
@@ -1071,27 +1076,19 @@ function buildPrompt(bot, cfg, item, target) {
     ].join("\n");
   }
 
-  const voice = "- Voice: confident crypto-native trader, punchy and fun but credible. At most one emoji.\n- The only brand you mention is StayLiquid. Never mention other platforms, exchanges, launchpads or wallets (no pump.fun, Pump fun, Raydium, Jupiter, Phantom, etc.).";
-  const noPromises = "- Never promise profits or guaranteed returns. Past results are not a guarantee.";
-  if (item.topic === "trades") {
-    return [
-      "Write ONE tweet for StayLiquid's X account celebrating a winning trade just closed by the StayLiquid trading bot (a copy-trading bot for Solana memecoins).",
-      "Rules:", voice, noPromises,
-      "- Lead with the result (percentage and SOL), then sell StayLiquid: invite people to copy the bot live on StayLiquid. Do not write the web address: it is added automatically.",
-      ...common, "", "FACTS:", ...item.facts.map(f => `- ${f}`)
-    ].join("\n");
-  }
+  // StayLiquid: las reglas del prompt están en plantillas.js (las aprueba marketing). Las operaciones no pasan
+  // por la IA: son la plantilla fija del terminal en vivo (writeTweet).
   if (item.topic === "promo") {
     return [
-      "Write ONE promotional tweet for StayLiquid, a copy-trading bot for Solana memecoins.",
-      "Rules:", voice, noPromises,
-      "- Make people curious to check the app. Do not write the web address: it is added automatically.",
+      "Write ONE promotional tweet for StayLiquid, a live terminal for Solana memecoins where a trading bot's buys and sells appear on-chain in real time.",
+      "Rules:", ...SL_PROMPT_RULES,
+      "- Make people curious to check the live terminal. Do not write the web address: it is added automatically.",
       ...common, "", "FACTS:", ...item.facts.map(f => `- ${f}`)
     ].join("\n");
   }
   return [
-    `Write ONE tweet for StayLiquid's X account (a Solana memecoin copy-trading bot) sharing this ${item.topic === "memecoins" ? "memecoin" : "crypto"} news.`,
-    "Rules:", voice,
+    `Write ONE tweet for StayLiquid's X account (a live terminal for Solana memecoins) sharing this ${item.topic === "memecoins" ? "memecoin" : "crypto"} news.`,
+    "Rules:", ...SL_PROMPT_RULES,
     "- Newsy and fast: what happened and why traders should care. You may end with a short nod to StayLiquid.",
     ...common, "",
     `HEADLINE: ${item.title}`,
@@ -1099,18 +1096,36 @@ function buildPrompt(bot, cfg, item, target) {
   ].join("\n");
 }
 
-async function writeTweet(env, bot, cfg, item, withLink) {
+// fallbacks: un Set donde se apunta por qué no escribió Claude (para una sola línea en la Actividad).
+async function writeTweet(env, bot, cfg, item, withLink, fallbacks = new Set()) {
   const maxBody = withLink ? 280 - X_URL_LENGTH - 1 : 280;
+
+  // El terminal en vivo de StayLiquid: plantilla fija, con sus cifras tal cual, sin IA.
+  if (bot === "stayliquid" && item.topic === "trades" && item.stats) {
+    const text = terminalTweet(item.stats, { language: cfg.language });
+    const full = item.url ? `${text}\n${item.url}` : text;
+    const problems = brakeProblems(full);
+    if (problems.length) throw new Error(`la plantilla del terminal rompe los frenos: ${problems.join("; ")}`);
+    if (tweetLength(full) > 280) throw new Error("la plantilla del terminal no cabe en un tweet");
+    return full;
+  }
+
   const target = Math.min(240, maxBody - 10);
   const prompt = buildPrompt(bot, cfg, item, target);
 
+  // En StayLiquid, un texto que rompe los frenos se vuelve a pedir una vez; si vuelve a romperlos, no se crea.
   let text = "";
-  for (let attempt = 0; attempt < 2 && text.length < 20; attempt++) {
-    text = tidyAIText(await askAI(env, cfg.model, prompt, 2000));
+  let problems = [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const out = await writeWithAI({ env, cfg, prompt, maxTokens: 2000 });
+    if (out.fallback) fallbacks.add(out.fallback);
+    text = stripBareDomains(tidyAIText(out.text));
+    if (bot === "stayliquid") text = scrubOtherBrands(text);
+    problems = bot === "stayliquid" ? brakeProblems(text) : [];
+    if (text.length >= 20 && !problems.length) break;
   }
   if (text.length < 20) throw new Error("respuesta vacía de la IA");
-  text = stripBareDomains(text);
-  if (bot === "stayliquid") text = scrubOtherBrands(text);
+  if (problems.length) throw new Error(`el texto rompe los frenos (${problems.join("; ")})`);
 
   if (text.length > maxBody) {
     const cut = text.slice(0, maxBody - 1);
@@ -1118,28 +1133,6 @@ async function writeTweet(env, bot, cfg, item, withLink) {
   }
 
   return withLink && item.url ? `${text}\n${item.url}` : text;
-}
-
-async function askAI(env, model, prompt, maxTokens) {
-  if (!env.AI) throw new UserError("Falta el binding de Workers AI (AI).");
-  const result = await env.AI.run(model, {
-    messages: [
-      { role: "system", content: "You are the social media editor of a crypto and financial news brand. You are rigorous and concise." },
-      { role: "user", content: prompt }
-    ],
-    max_tokens: maxTokens
-  });
-  return extractAIText(result);
-}
-
-function extractAIText(result) {
-  if (typeof result === "string") return result;
-  if (!result || typeof result !== "object") return "";
-  const choice = result.choices?.[0];
-  if (choice) return choice.message?.content || choice.text || "";
-  if (typeof result.response === "string") return result.response;
-  if (typeof result.output_text === "string") return result.output_text;
-  return "";
 }
 
 function tidyAIText(text) {
@@ -1155,13 +1148,6 @@ function tidyAIText(text) {
     .trim()
     .replace(/^["'“”«»]+|["'“”«»]+$/g, "")
     .trim();
-}
-
-function formatDuration(ms) {
-  const min = Math.max(1, Math.round(ms / 60000));
-  if (min < 60) return `${min} min`;
-  const h = Math.floor(min / 60);
-  return h < 48 ? `${h} h ${min % 60} min` : `${Math.round(h / 24)} days`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,9 +1409,8 @@ function validateConfig(bot, body) {
   num("costPerTweetEur", 0, 10);
   num("costPerLinkTweetEur", 0, 10);
   if (bot === "stayliquid") {
-    if (body.tradesAlwaysLink !== undefined) out.tradesAlwaysLink = Boolean(body.tradesAlwaysLink);
-    num("minTradePct", 0, 10000);
     num("minTradeSol", 0, 1000);
+    num("terminalHours", 1, 168);
   }
 
   for (const key of ["windowStart", "windowEnd", "linkEvery"]) {
@@ -1460,8 +1445,19 @@ function validateConfig(bot, body) {
 
   if (body.model !== undefined) {
     const model = String(body.model).trim();
-    if (!/^@cf\/[\w.\-/]+$/.test(model)) throw new UserError("El modelo debe tener la forma @cf/...");
+    if (!/^@cf\/[\w.\-/]+$/.test(model)) throw new UserError("El modelo de Workers AI debe tener la forma @cf/...");
     out.model = model;
+  }
+
+  if (body.aiProvider !== undefined) {
+    if (!PROVIDERS.includes(body.aiProvider)) throw new UserError(`Quién escribe: ${PROVIDERS.join(" o ")}.`);
+    out.aiProvider = body.aiProvider;
+  }
+
+  if (body.claudeModel !== undefined) {
+    const model = String(body.claudeModel).trim();
+    if (!isClaudeModel(model)) throw new UserError("El modelo de Claude debe tener la forma claude-... (por ejemplo, claude-opus-5-5).");
+    out.claudeModel = model;
   }
 
   if (body.timezone !== undefined) {
@@ -1534,13 +1530,7 @@ function cleanText(value) {
   return String(value || "").replace(/\r\n/g, "\n").trim();
 }
 
-// X convierte en enlace cualquier dominio aunque no lleve https:// (pump.fun, x.com...), y eso lo cobra como enlace.
-const BARE_DOMAIN = /(^|[^\w@/.-])((?:[a-z0-9-]+\.)+(?:com|net|org|io|fun|tech|xyz|app|ai|co|dev|gg|so|me|finance|money|exchange|trade|news|info|tv|ly|to|sh|us|uk|es|cc|pro|bot|lol|meme|sol|wtf))(?![\w-])/gi;
-
-function hasLink(text) {
-  const withoutUrls = String(text).replace(/https?:\/\/\S+/gi, " ");
-  return /https?:\/\/\S+/i.test(text) || new RegExp(BARE_DOMAIN.source, "i").test(withoutUrls);
-}
+// hasLink, stripBareDomains y los frenos están en frenos.js.
 
 // En StayLiquid solo se nombra a StayLiquid: fuera menciones a otras plataformas.
 function scrubOtherBrands(text) {
@@ -1555,17 +1545,6 @@ function scrubOtherBrands(text) {
 // Enlaces de StayLiquid: cualquier https:// que no sea de stayliquid.tech se cambia por la web.
 function onlyAppLinks(text, appUrl) {
   return String(text).replace(/https?:\/\/\S+/gi, url => /^https?:\/\/([a-z0-9-]+\.)*stayliquid\.tech(\/|$)/i.test(url) ? url : appUrl);
-}
-
-// Quita los dominios sueltos que escribe la IA (pump.fun → Pump fun) para que X no los convierta en enlace.
-// Los enlaces completos (https://...) que pone el bot a propósito se respetan.
-function stripBareDomains(text) {
-  return String(text).split(/(https?:\/\/\S+)/i).map((part, i) => i % 2 ? part : part.replace(BARE_DOMAIN, (_, pre, domain) => {
-    if (/^pump\.fun$/i.test(domain)) return `${pre}Pump fun`;
-    if (/^stayliquid\./i.test(domain)) return `${pre}StayLiquid`;
-    const name = domain.split(".")[0];
-    return pre + name.charAt(0).toUpperCase() + name.slice(1);
-  })).join("");
 }
 
 export function tweetLength(text) {
