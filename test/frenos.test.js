@@ -1,7 +1,16 @@
 // The brakes every StayLiquid tweet goes through before it is queued or published.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { brakeProblems, stripBareDomains, hasLink } from "../src/frenos.js";
+import { brakeProblems, stripBareDomains, hasLink, BrakeError } from "../src/frenos.js";
+
+test("a text that breaks the brakes carries the text, the reasons and the note for Errores", () => {
+  const error = new BrakeError("Copy the bot now", ["invita a copiar el bot («copy the bot»)"]);
+  assert.ok(error instanceof Error);
+  assert.equal(error.text, "Copy the bot now");
+  assert.deepEqual(error.problems, ["invita a copiar el bot («copy the bot»)"]);
+  assert.equal(error.message, "el texto rompe los frenos (invita a copiar el bot («copy the bot»))");
+  assert.match(error.note, /^No se publica: invita a copiar el bot.*Edítalo o bórralo\.$/);
+});
 
 const blocked = [
   ["Copy the bot live on StayLiquid", /copy the bot/],
@@ -64,6 +73,17 @@ test("a full https link to the app is not a bare domain", () => {
 
 test("stripBareDomains still turns pump.fun into Pump fun and keeps real links", () => {
   assert.equal(stripBareDomains("New launch on pump.fun https://stayliquid.tech"), "New launch on Pump fun https://stayliquid.tech");
+});
+
+test("a missing space after a full stop is not a domain: «profit.Sol» keeps the word", () => {
+  assert.equal(stripBareDomains("Took profit.Sol is up 4% today"), "Took profit. Sol is up 4% today");
+  assert.equal(stripBareDomains("Big move.SOL leads the day"), "Big move. SOL leads the day");
+  assert.deepEqual(brakeProblems(stripBareDomains("Took profit.Sol is up 4% today")), []);
+});
+
+test("a lowercase bare domain is still removed, and Pump.Fun is still Pump fun", () => {
+  assert.equal(stripBareDomains("Trending on dexscreener.com now"), "Trending on Dexscreener now");
+  assert.equal(stripBareDomains("New launch on Pump.Fun today"), "New launch on Pump fun today");
 });
 
 test("hasLink sees full links and bare domains", () => {

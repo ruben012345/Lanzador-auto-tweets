@@ -51,7 +51,7 @@ test("Claude writes the tweet: Opus 5.5, low effort, server fallbacks and room f
   const ai = fakeWorkersAI();
   const claude = fakeClaude(ok("Written by Claude for the test."));
   const out = await writeWithAI({ env: { ...KEY_ENV, AI: ai }, cfg: cfg(), prompt: "Write one tweet.", maxTokens: 2000, makeClient: claude.make });
-  assert.deepEqual(out, { text: "Written by Claude for the test.", provider: "claude", fallback: null });
+  assert.deepEqual(out, { text: "Written by Claude for the test.", provider: "claude", model: "claude-opus-5-5", fallback: null });
   assert.equal(ai.calls.length, 0);
   const p = claude.calls[0];
   assert.equal(p.model, "claude-opus-5-5");
@@ -62,6 +62,25 @@ test("Claude writes the tweet: Opus 5.5, low effort, server fallbacks and room f
   assert.equal(p.thinking, undefined, "Opus 5.5 rejects disabled thinking: leave it out");
   assert.equal(typeof p.system, "string");
   assert.deepEqual(p.messages, [{ role: "user", content: "Write one tweet." }]);
+});
+
+test("the model that answered is reported, not the one asked for (server fallbacks can switch it)", async () => {
+  const claude = fakeClaude({ ...ok("Written by the fallback model."), model: "claude-sonnet-5-5" });
+  const out = await writeWithAI({ env: { ...KEY_ENV, AI: fakeWorkersAI() }, cfg: cfg(), prompt: "x", maxTokens: 2000, makeClient: claude.make });
+  assert.equal(claude.calls[0].model, "claude-opus-5-5");
+  assert.equal(out.model, "claude-sonnet-5-5");
+});
+
+test("without a model in the answer, the model asked for is reported", async () => {
+  const claude = fakeClaude(ok("No model field in this answer."));
+  const out = await writeWithAI({ env: { ...KEY_ENV, AI: fakeWorkersAI() }, cfg: cfg(), prompt: "x", maxTokens: 2000, makeClient: claude.make });
+  assert.equal(out.model, "claude-opus-5-5");
+});
+
+test("when Workers AI writes, its model from Ajustes is reported", async () => {
+  const out = await writeWithAI({ env: { AI: fakeWorkersAI() }, cfg: cfg(), prompt: "x", maxTokens: 2000 });
+  assert.equal(out.provider, "workers-ai");
+  assert.equal(out.model, "@cf/zai-org/glm-4.7-flash");
 });
 
 test("the bot's Claude model setting is used", async () => {
@@ -127,7 +146,7 @@ test("provider workers-ai never calls Claude even with the key", async () => {
   const claude = fakeClaude(ok("should not be used"));
   const out = await writeWithAI({ env: { ...KEY_ENV, AI: fakeWorkersAI() }, cfg: cfg({ aiProvider: "workers-ai" }), prompt: "x", maxTokens: 2000, makeClient: claude.make });
   assert.equal(claude.calls.length, 0);
-  assert.deepEqual(out, { text: "Written by Workers AI for the test.", provider: "workers-ai", fallback: null });
+  assert.deepEqual(out, { text: "Written by Workers AI for the test.", provider: "workers-ai", model: "@cf/zai-org/glm-4.7-flash", fallback: null });
 });
 
 test("if Workers AI also fails, the error is raised", async () => {

@@ -8,7 +8,7 @@
 import { DurableObject } from "cloudflare:workers";
 import APP_HTML from "./app.html";
 import { writeWithAI, isClaudeModel, CLAUDE_DEFAULT_MODEL, PROVIDERS } from "./ia.js";
-import { brakeProblems, hasLink, stripBareDomains } from "./frenos.js";
+import { brakeProblems, hasLink, stripBareDomains, BrakeError } from "./frenos.js";
 import { summarizeCloses, terminalTweet, terminalFacts, statsFromFacts, promoFacts, PROMO_ANGLES, SL_PROMPT_RULES } from "./plantillas.js";
 import { sendHeartbeat } from "./latido.js";
 
@@ -377,8 +377,7 @@ async function route(request, url, env, bot) {
     const out = await writeWithAI({ env, cfg, prompt: "Reply only with this sentence: The AI is working.", maxTokens: 1000 })
       .catch(error => { throw new UserError(`La IA no responde: ${error.message || error}`); });
     if (out.fallback) await log(env, bot, "warn", `Claude no escribió (${out.fallback}); respondió Workers AI.`);
-    const model = out.provider === "claude" ? cfg.claudeModel : cfg.model;
-    return json({ ok: true, provider: out.provider, model, fallback: out.fallback, text: `${out.text} (${model})` });
+    return json({ ok: true, provider: out.provider, model: out.model, fallback: out.fallback, text: `${out.text} (${out.model})` });
   }
 
   const match = path.match(/^\/api\/tweets\/(\d+)\/(edit|mode|publish|retry|delete|rewrite)$/);
@@ -1005,6 +1004,11 @@ async function generateBatch(env, bot, count, mode, { fromCron = false, topic = 
         created.push(id);
       } catch (error) {
         failures.push(`${item.title}: ${error.message || error}`);
+        // Rompió los frenos dos veces: se guarda en Errores, sin hora. Así su clave queda usada y la
+        // siguiente vuelta no vuelve a pagar a la IA por el mismo material; una persona lo edita o lo borra.
+        if (error instanceof BrakeError) {
+          await rememberBrokenTweet(env, bot, mode, item, error).catch(e => console.error("brake record", e));
+        }
       }
     }
 
@@ -1017,6 +1021,14 @@ async function generateBatch(env, bot, count, mode, { fromCron = false, topic = 
   } finally {
     await releaseLock(env, `generate:${bot}`, lock);
   }
+}
+
+async function rememberBrokenTweet(env, bot, mode, item, error) {
+  await insertTweet(env, bot, {
+    text: error.text, mode, articleUrl: item.key, articleTitle: item.title,
+    articleSummary: item.facts ? item.facts.join("\n") : item.description,
+    topic: item.topic, linkUrl: item.url, error: error.note
+  });
 }
 
 async function rewriteTweet(env, bot, cfg, tweet) {
@@ -1153,7 +1165,7 @@ async function writeTweet(env, bot, cfg, item, withLink, ai = newAIBatch()) {
     if (text.length >= 20 && !problems.length) break;
   }
   if (text.length < 20) throw new Error("respuesta vacía de la IA");
-  if (problems.length) throw new Error(`el texto rompe los frenos (${problems.join("; ")})`);
+  if (problems.length) throw new BrakeError(text, problems);
 
   if (text.length > maxBody) {
     const cut = text.slice(0, maxBody - 1);
@@ -1511,13 +1523,14 @@ async function setKey(env, key, value) {
   ).bind(key, String(value)).run();
 }
 
-async function insertTweet(env, bot, { text, mode, articleUrl, articleTitle, articleSummary = null, topic, linkUrl = null }) {
+// error: si llega, el tweet nace ya en Errores (status 'error'), nunca en la cola.
+async function insertTweet(env, bot, { text, mode, articleUrl, articleTitle, articleSummary = null, topic, linkUrl = null, error = null }) {
   const topics = BOTS[bot].topics;
   const safeTopic = topics[topic] ? topic : (topics.other ? "other" : Object.keys(topics)[0]);
   const result = await env.DB.prepare(`
-    INSERT INTO tweets(bot, text, mode, status, has_link, article_url, article_title, article_summary, topic, link_url, created_at)
-    VALUES(?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
-  `).bind(bot, text, mode, hasLink(text) ? 1 : 0, articleUrl, articleTitle, articleSummary, safeTopic, linkUrl, new Date().toISOString()).run();
+    INSERT INTO tweets(bot, text, mode, status, error, has_link, article_url, article_title, article_summary, topic, link_url, created_at)
+    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(bot, text, mode, error ? "error" : "pending", error, hasLink(text) ? 1 : 0, articleUrl, articleTitle, articleSummary, safeTopic, linkUrl, new Date().toISOString()).run();
   return result.meta.last_row_id;
 }
 

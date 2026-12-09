@@ -49,7 +49,8 @@ export async function askClaude(client, model, prompt) {
   if (response.stop_reason === "max_tokens") throw new ClaudeFallback("respuesta de Claude cortada por max_tokens");
   const text = (response.content || []).filter(b => b.type === "text").map(b => b.text).join("").trim();
   if (!text) throw new ClaudeFallback(`respuesta vacía de Claude (${response.stop_reason})`);
-  return text;
+  // Con fallbacks del servidor puede responder otro modelo: response.model dice cuál fue.
+  return { text, model: response.model || model };
 }
 
 // El motivo, en palabras del panel. Por tipo y estado del error, nunca por su mensaje.
@@ -95,7 +96,8 @@ export function extractAIText(result) {
   return "";
 }
 
-// Escribe con el proveedor del bot. Devuelve { text, provider, fallback }: fallback es el motivo
+// Escribe con el proveedor del bot. Devuelve { text, provider, model, fallback }: model es el que respondió;
+// fallback es el motivo
 // por el que no escribió Claude cuando el bot estaba en Claude (null si no hubo vuelta).
 // state: un objeto compartido por una tanda. Si Claude falla por la API o la red, el resto de la tanda
 // no lo vuelve a intentar (un rechazo o una respuesta vacía son de un texto concreto y no cuentan).
@@ -106,13 +108,13 @@ export async function writeWithAI({ env, cfg, prompt, maxTokens, makeClient = ma
     fallback = state.claudeDown;
   } else if (choice.provider === "claude") {
     try {
-      const text = await askClaude(makeClient(env), cfg.claudeModel || CLAUDE_DEFAULT_MODEL, prompt);
-      return { text, provider: "claude", fallback: null };
+      const { text, model } = await askClaude(makeClient(env), cfg.claudeModel || CLAUDE_DEFAULT_MODEL, prompt);
+      return { text, provider: "claude", model, fallback: null };
     } catch (error) {
       fallback = describeClaudeError(error);
       if (!(error instanceof ClaudeFallback)) state.claudeDown = fallback;
     }
   }
   const text = await askWorkersAI(env, cfg.model, prompt, maxTokens);
-  return { text, provider: "workers-ai", fallback };
+  return { text, provider: "workers-ai", model: cfg.model, fallback };
 }

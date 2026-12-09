@@ -17,6 +17,9 @@ export function stripBareDomains(text) {
   return String(text).split(/(https?:\/\/\S+)/i).map((part, i) => i % 2 ? part : part.replace(BARE_DOMAIN, (_, pre, domain) => {
     if (/^pump\.fun$/i.test(domain)) return `${pre}Pump fun`;
     if (/^stayliquid\./i.test(domain)) return `${pre}StayLiquid`;
+    // «profit.Sol»: falta el espacio tras un punto, no es un dominio. Se pone el espacio y se guarda la palabra.
+    const dot = domain.lastIndexOf(".");
+    if (/^[A-Z]/.test(domain.slice(dot + 1))) return `${pre}${stripBareDomains(domain.slice(0, dot))}. ${domain.slice(dot + 1)}`;
     const name = domain.split(".")[0];
     return pre + name.charAt(0).toUpperCase() + name.slice(1);
   })).join("");
@@ -65,6 +68,17 @@ const RULES = [
     ]
   }
 ];
+
+// Un texto de la IA que rompe los frenos. Lleva el texto para guardarlo en Errores: así su clave queda
+// usada y la siguiente vuelta no vuelve a pagar a la IA por el mismo material.
+export class BrakeError extends Error {
+  constructor(text, problems) {
+    super(`el texto rompe los frenos (${problems.join("; ")})`);
+    this.text = text;
+    this.problems = problems;
+    this.note = `No se publica: ${problems.join("; ")}. Edítalo o bórralo.`;
+  }
+}
 
 // Devuelve la lista de frenos que rompe el texto (vacía si ninguno).
 export function brakeProblems(text) {
