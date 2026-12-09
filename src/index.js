@@ -289,12 +289,21 @@ async function route(request, url, env, bot) {
       "SELECT * FROM tweets WHERE bot=? AND status IN ('pending','error') AND article_url IS NOT NULL ORDER BY scheduled_at IS NULL, scheduled_at, id"
     ).bind(bot).all();
     const todo = (rows.results || []).filter(t => looksSpanish(t.text) !== (cfg.language === "es"));
+    // Uno que no se puede rehacer (un tweet viejo de operaciones, uno que rompe los frenos) se salta:
+    // si parase aquí, ese mismo tweet taparía a los demás en cada intento.
     let done = 0;
-    for (const tweet of todo.slice(0, 3)) {
-      await rewriteTweet(env, bot, cfg, tweet);
-      done++;
+    const skipped = [];
+    for (const tweet of todo) {
+      if (done >= 3 || done + skipped.length >= 6) break;   // tope de llamadas a la IA por clic
+      try {
+        await rewriteTweet(env, bot, cfg, tweet);
+        done++;
+      } catch (error) {
+        skipped.push(`#${tweet.id}: ${error.message || error}`);
+      }
     }
-    return json({ ok: true, done, remaining: todo.length - done });
+    if (skipped.length) await log(env, bot, "warn", `No se pudieron rehacer ${skipped.length}: ${skipped.join(" | ").slice(0, 900)}`);
+    return json({ ok: true, done, skipped: skipped.length, remaining: todo.length - done - skipped.length });
   }
 
   if (path === "/api/reschedule") {
@@ -402,6 +411,13 @@ async function tweetAction(env, bot, id, action, body) {
   if (action === "edit") {
     const text = cleanText(body.text);
     checkLength(text);
+    if (isOldTradesTweet(tweet)) {
+      // Un tweet viejo de operaciones que una persona reescribe pasa a ser suyo, escrito a mano:
+      // así «edítalo» es de verdad una salida (los frenos se siguen mirando al publicar).
+      await env.DB.prepare("UPDATE tweets SET text=?, has_link=?, article_url=NULL, article_title='Escrito a mano' WHERE id=?")
+        .bind(text, hasLink(text) ? 1 : 0, id).run();
+      return { ok: true };
+    }
     await env.DB.prepare("UPDATE tweets SET text=?, has_link=? WHERE id=?")
       .bind(text, hasLink(text) ? 1 : 0, id).run();
     return { ok: true };
@@ -618,7 +634,8 @@ async function publishTweet(env, tweet, { manual }) {
   if (bot === "stayliquid") {
     const problems = brakeProblems(tweet.text);
     // Los tweets de operaciones de antes de la plantilla del terminal (una ganancia suelta) no salen.
-    if (tweet.topic === "trades" && !statsFromFacts(tweet.article_summary)) {
+    // Solo los de la IA (con clave); los escritos o editados a mano no llevan article_url.
+    if (isOldTradesTweet(tweet)) {
       problems.push("es un tweet de operaciones de antes de la plantilla del terminal (ganancias sueltas)");
     }
     if (problems.length) {
@@ -873,8 +890,9 @@ async function collectMaterial(env, bot, cfg, topicFilter) {
 // sin IA, para que cada cifra salga tal cual, con su fuente y diciendo que es bruta.
 async function fetchTerminalSummary(env, bot, cfg) {
   // Uno cada vez: mientras haya un tweet del terminal esperando, no se prepara otro (se solaparían).
+  // Solo cuentan los del terminal: un tweet viejo de operaciones esperando a mano no lo puede tapar.
   const waiting = await env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM tweets WHERE bot=? AND topic='trades' AND status IN ('pending','sending')"
+    "SELECT COUNT(*) AS n FROM tweets WHERE bot=? AND topic='trades' AND status IN ('pending','sending') AND article_url LIKE 'stayliquid:terminal:%'"
   ).bind(bot).first();
   if (Number(waiting?.n || 0) > 0) return [];
   const history = await fetchStayLiquidHistory(cfg);
@@ -1023,6 +1041,11 @@ async function generateBatch(env, bot, count, mode, { fromCron = false, topic = 
   }
 }
 
+// Un tweet de operaciones que escribió la IA antes de la plantilla del terminal (una ganancia suelta).
+function isOldTradesTweet(tweet) {
+  return tweet.bot === "stayliquid" && tweet.topic === "trades" && Boolean(tweet.article_url) && !statsFromFacts(tweet.article_summary);
+}
+
 async function rememberBrokenTweet(env, bot, mode, item, error) {
   await insertTweet(env, bot, {
     text: error.text, mode, articleUrl: item.key, articleTitle: item.title,
@@ -1156,16 +1179,19 @@ async function writeTweet(env, bot, cfg, item, withLink, ai = newAIBatch()) {
   // En StayLiquid, un texto que rompe los frenos se vuelve a pedir una vez; si vuelve a romperlos, no se crea.
   let text = "";
   let problems = [];
+  let broken = null;   // el último texto que rompió los frenos, por si el siguiente intento sale vacío
   for (let attempt = 0; attempt < 2; attempt++) {
     const out = await writeWithAI({ env, cfg, prompt, maxTokens: 2000, state: ai.state });
     if (out.fallback) ai.fallbacks.add(out.fallback);
     text = stripBareDomains(tidyAIText(out.text));
     if (bot === "stayliquid") text = scrubOtherBrands(text);
     problems = bot === "stayliquid" ? brakeProblems(text) : [];
+    if (problems.length && text.length >= 20) broken = new BrakeError(text, problems);
     if (text.length >= 20 && !problems.length) break;
   }
+  if (text.length >= 20 && !problems.length) broken = null;
+  if (broken) throw broken;
   if (text.length < 20) throw new Error("respuesta vacía de la IA");
-  if (problems.length) throw new BrakeError(text, problems);
 
   if (text.length > maxBody) {
     const cut = text.slice(0, maxBody - 1);
