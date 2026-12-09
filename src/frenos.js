@@ -27,26 +27,35 @@ const RULES = [
     why: "invita a copiar el bot («copy the bot»)",
     patterns: [
       /\bcop(?:y|ies|ying)\s+(?:the\s+|our\s+|this\s+)?(?:stayliquid\s+)?(?:trading\s+)?bot\b/i,
-      /\bcopy(?:ing)?\s+(?:it|them|its\s+trades?|every\s+trade|each\s+trade|the\s+trades?|its\s+moves)\b/i,
+      /\bcopy(?:ing)?\s+(?:it|them|its\s+trades?|every\s+trade|each\s+trade|the\s+trades?|its\s+moves|our\s+trades?|my\s+trades?)\b/i,
+      /\bcopy[\s-]?trad(?:e|es|ed|ing|er|ers)\b/i,
+      /\bmirror(?:ing)?\s+(?:the|our)\s+(?:stayliquid\s+)?bot\b/i,
       /\bcopi(?:a|ar|ad|en|ando)\s+(?:el|al)\s+(?:bot|robot)\b/i,
       /\bc[oó]pia(?:lo|los|la|las)\b/i,
-      /\bcopi(?:a|ar|ad)\s+(?:sus|cada)\s+operaci[oó]n(?:es)?\b/i
+      /\bcopi(?:a|ar|ad|en)\s+(?:sus|cada|nuestras|las)\s+operaci[oó]n(?:es)?\b/i
     ]
   },
   {
-    why: "dice que StayLiquid nunca tiene tus fondos («never holds your funds»), y el Auto Copy los custodia",
+    why: "promociona el Auto Copy (regla 3: no se promociona)",
+    patterns: [/\bauto[\s-]?cop(?:y|ia)\b/i]
+  },
+  {
+    why: "dice que StayLiquid nunca tiene tus fondos («never holds your funds», «non-custodial»), y hay una parte que los custodia",
     patterns: [
-      /\bnever\s+(?:holds?|touch(?:es)?|custod(?:y|ies))\s+(?:your|users?'?|user's|the)\s+funds\b/i,
+      /\b(?:never|don'?t|do\s+not|doesn'?t|does\s+not|won'?t|will\s+not)\s+(?:holds?|have|has|touch(?:es)?|custod(?:y|ies)|keeps?)\s+(?:your|users?'?|user's|the|any)\s+(?:funds|money|crypto|coins|sol)\b/i,
+      /\bnon[\s-]?custodial\b/i,
+      /\bno\s+custodia\b/i,
       /\bnunca\s+(?:custodia|tiene|toca|guarda)\s+(?:tus|sus|los)\s+fondos\b/i
     ]
   },
   {
     why: "promesa de rentabilidad o de «sin riesgo»",
     patterns: [
-      /\bguaranteed\b/i,
+      /\bguaranteed\s+(?:profits?|returns?|gains?|income|results?|money|wins?|yield)\b/i,
       /\bguarantee[sd]?\s+(?:profits?|returns?|gains?|income|results?)\b/i,
+      /\b(?:profits?|returns?|gains?|income|results?)\s+(?:are\s+|is\s+)?guaranteed\b/i,
       /\brisk[\s-]?free\b/i,
-      /\b(?:no|zero|without)\s+risk\b/i,
+      /\b(?:no|zero|without)\s+risk\b(?!\s+of\b)/i,
       /\b(?:easy|free)\s+money\b/i,
       /\bcan'?t\s+lose\b/i,
       /\bpassive\s+income\b/i,

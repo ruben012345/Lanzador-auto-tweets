@@ -112,8 +112,8 @@ const BOTS = {
       topicPlan: { trades: 3, memecoins: 2, crypto: 2, promo: 1 },
       appUrl: "https://stayliquid.tech",
       historyUrl: "https://stayliquid.tech/api/copy/history",
-      terminalHours: 24,         // el tweet del terminal resume las operaciones cerradas en estas horas
-      minTradeSol: 0.2           // cuenta las operaciones con una compra de al menos esto (ganen o pierdan)
+      terminalHours: 24,         // el tweet del terminal resume todas las operaciones cerradas en estas horas
+      minTradeSol: 0.2           // el mejor y el peor % solo miran compras de al menos esto (con menos, el % no dice nada)
     }
   }
 };
@@ -618,6 +618,10 @@ async function publishTweet(env, tweet, { manual }) {
   // Frenos de StayLiquid (regla 4): también para los tweets que ya estaban en la cola antes de este cambio.
   if (bot === "stayliquid") {
     const problems = brakeProblems(tweet.text);
+    // Los tweets de operaciones de antes de la plantilla del terminal (una ganancia suelta) no salen.
+    if (tweet.topic === "trades" && !statsFromFacts(tweet.article_summary)) {
+      problems.push("es un tweet de operaciones de antes de la plantilla del terminal (ganancias sueltas)");
+    }
     if (problems.length) {
       const message = `No se publica: ${problems.join("; ")}. Edítalo o bórralo.`;
       await env.DB.prepare("UPDATE tweets SET status='error', error=? WHERE id=? AND status IN ('pending','error')").bind(message, tweet.id).run();
@@ -646,7 +650,8 @@ async function publishTweet(env, tweet, { manual }) {
     await env.DB.prepare(
       "UPDATE tweets SET status='published', x_post_id=?, published_at=?, cost_eur=?, error=NULL WHERE id=?"
     ).bind(xId, new Date().toISOString(), cost, tweet.id).run();
-    await log(env, bot, "ok", `Tweet #${tweet.id} publicado en X${manual ? " (a mano)" : " (automático)"}.`);
+    // Ya está en X: nada de lo que sigue puede llevarlo al catch (lo marcaría como error y se podría publicar dos veces).
+    await log(env, bot, "ok", `Tweet #${tweet.id} publicado en X${manual ? " (a mano)" : " (automático)"}.`).catch(() => {});
     // Latido a Better Stack: si deja de llegar, alguien se entera de que el bot no publica. Nunca rompe la publicación.
     const beat = await sendHeartbeat(env);
     if (env.HEARTBEAT_URL && !beat.sent) {
@@ -868,6 +873,11 @@ async function collectMaterial(env, bot, cfg, topicFilter) {
 // stayliquid.tech). Uno nuevo cada vez que se cierra una operación; el texto es una plantilla fija (plantillas.js),
 // sin IA, para que cada cifra salga tal cual, con su fuente y diciendo que es bruta.
 async function fetchTerminalSummary(env, bot, cfg) {
+  // Uno cada vez: mientras haya un tweet del terminal esperando, no se prepara otro (se solaparían).
+  const waiting = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM tweets WHERE bot=? AND topic='trades' AND status IN ('pending','sending')"
+  ).bind(bot).first();
+  if (Number(waiting?.n || 0) > 0) return [];
   const history = await fetchStayLiquidHistory(cfg);
   const stats = summarizeCloses(computeCloses(history.items || []), {
     now: Date.now(), windowHours: Number(cfg.terminalHours) || 24, minSol: Number(cfg.minTradeSol) || 0
@@ -979,12 +989,12 @@ async function generateBatch(env, bot, count, mode, { fromCron = false, topic = 
 
     const created = [];
     const failures = [];
-    const fallbacks = new Set();   // por qué no escribió Claude, si el bot estaba en Claude
+    const ai = newAIBatch();   // por qué no escribió Claude, y si ya falló en esta tanda
 
     for (const item of selected) {
       try {
         const withLink = item.alwaysLink || await nextNeedsLink(env, bot, cfg);
-        const text = await writeTweet(env, bot, cfg, item, withLink, fallbacks);
+        const text = await writeTweet(env, bot, cfg, item, withLink, ai);
         const id = await insertTweet(env, bot, {
           text, mode, articleUrl: item.key, articleTitle: item.title,
           articleSummary: item.facts ? item.facts.join("\n") : item.description,
@@ -998,7 +1008,7 @@ async function generateBatch(env, bot, count, mode, { fromCron = false, topic = 
       }
     }
 
-    if (fallbacks.size) await log(env, bot, "warn", `Claude no escribió (${[...fallbacks].join("; ")}): se usó Workers AI.`);
+    await logFallbacks(env, bot, ai);
     if (created.length) await log(env, bot, "ok", `${created.length} tweets nuevos creados como ${modeName(mode)}.`);
     if (failures.length) await log(env, bot, "error", `La IA falló en ${failures.length}: ${failures.join(" | ").slice(0, 900)}`);
     if (!created.length) throw new UserError("La IA no pudo redactar ningún tweet. Mira la pestaña Actividad.");
@@ -1023,9 +1033,9 @@ async function rewriteTweet(env, bot, cfg, tweet) {
     item.stats = statsFromFacts(tweet.article_summary);
     if (!item.stats) throw new UserError("Este tweet de operaciones es de antes de las plantillas del terminal: bórralo o edítalo a mano.");
   }
-  const fallbacks = new Set();
-  const text = await writeTweet(env, bot, cfg, item, Boolean(tweet.has_link), fallbacks);
-  if (fallbacks.size) await log(env, bot, "warn", `Claude no escribió (${[...fallbacks].join("; ")}): se usó Workers AI.`);
+  const ai = newAIBatch();
+  const text = await writeTweet(env, bot, cfg, item, Boolean(tweet.has_link), ai);
+  await logFallbacks(env, bot, ai);
   await env.DB.prepare("UPDATE tweets SET text=?, has_link=? WHERE id=?")
     .bind(text, hasLink(text) ? 1 : 0, tweet.id).run();
 }
@@ -1096,8 +1106,26 @@ function buildPrompt(bot, cfg, item, target) {
   ].join("\n");
 }
 
-// fallbacks: un Set donde se apunta por qué no escribió Claude (para una sola línea en la Actividad).
-async function writeTweet(env, bot, cfg, item, withLink, fallbacks = new Set()) {
+// Una tanda de escritura: por qué no escribió Claude (una sola línea en Actividad) y si ya falló en esta tanda.
+function newAIBatch() {
+  return { fallbacks: new Set(), state: {} };
+}
+
+// Una línea en Actividad cuando Claude no escribió. La falta de clave ya sale como aviso en el panel:
+// esa se apunta como mucho una vez por hora, para no llenar la Actividad en cada vuelta.
+async function logFallbacks(env, bot, ai) {
+  if (!ai.fallbacks.size) return;
+  const reasons = [...ai.fallbacks];
+  if (reasons.every(r => /ANTHROPIC_API_KEY/.test(r))) {
+    const last = Number(await getKey(env, botKey(bot, "claudeKeyWarnAt"))) || 0;
+    if (Date.now() - last < 3600000) return;
+    await setKey(env, botKey(bot, "claudeKeyWarnAt"), Date.now());
+  }
+  await log(env, bot, "warn", `Claude no escribió (${reasons.join("; ")}): se usó Workers AI.`);
+}
+
+// ai: la tanda de newAIBatch().
+async function writeTweet(env, bot, cfg, item, withLink, ai = newAIBatch()) {
   const maxBody = withLink ? 280 - X_URL_LENGTH - 1 : 280;
 
   // El terminal en vivo de StayLiquid: plantilla fija, con sus cifras tal cual, sin IA.
@@ -1117,8 +1145,8 @@ async function writeTweet(env, bot, cfg, item, withLink, fallbacks = new Set()) 
   let text = "";
   let problems = [];
   for (let attempt = 0; attempt < 2; attempt++) {
-    const out = await writeWithAI({ env, cfg, prompt, maxTokens: 2000 });
-    if (out.fallback) fallbacks.add(out.fallback);
+    const out = await writeWithAI({ env, cfg, prompt, maxTokens: 2000, state: ai.state });
+    if (out.fallback) ai.fallbacks.add(out.fallback);
     text = stripBareDomains(tidyAIText(out.text));
     if (bot === "stayliquid") text = scrubOtherBrands(text);
     problems = bot === "stayliquid" ? brakeProblems(text) : [];

@@ -32,7 +32,14 @@ test("a failing heartbeat never throws", async () => {
   const f = fakeFetch(new Error("network down"));
   const out = await sendHeartbeat({ HEARTBEAT_URL: URL_OK }, { fetchFn: f.fn });
   assert.equal(out.sent, false);
-  assert.match(out.reason, /network down|error/i);
+  assert.match(out.reason, /Error/);
+});
+
+test("the reason never carries the error message (it could hold the secret URL)", async () => {
+  const f = fakeFetch(new TypeError(`fetch failed for ${URL_OK}`));
+  const out = await sendHeartbeat({ HEARTBEAT_URL: URL_OK }, { fetchFn: f.fn });
+  assert.equal(out.sent, false);
+  assert.doesNotMatch(out.reason, /https|betterstack|test-not-real/);
 });
 
 test("an HTTP error from the heartbeat counts as not sent", async () => {

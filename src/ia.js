@@ -8,7 +8,8 @@ export const CLAUDE_DEFAULT_MODEL = "claude-opus-5-5";
 // Opus 5.5 siempre razona: el esfuerzo bajo lo mantiene corto, y max_tokens deja sitio al razonamiento
 // además del tweet (solo se paga lo que se usa).
 export const CLAUDE_MAX_TOKENS = 16000;
-const CLAUDE_TIMEOUT_MS = 60000;
+// 30 s y un reintento: con Claude caído, una llamada no pasa de ~1 min y el resto de la tanda va directo a Workers AI.
+const CLAUDE_TIMEOUT_MS = 30000;
 
 export const SYSTEM_PROMPT = "You are the social media editor of a crypto and financial news brand. You are rigorous and concise.";
 
@@ -45,6 +46,7 @@ export async function askClaude(client, model, prompt) {
     const category = response.stop_details?.category;
     throw new ClaudeFallback(`Claude lo rechazó${category ? ` (${category})` : ""}`);
   }
+  if (response.stop_reason === "max_tokens") throw new ClaudeFallback("respuesta de Claude cortada por max_tokens");
   const text = (response.content || []).filter(b => b.type === "text").map(b => b.text).join("").trim();
   if (!text) throw new ClaudeFallback(`respuesta vacía de Claude (${response.stop_reason})`);
   return text;
@@ -53,6 +55,7 @@ export async function askClaude(client, model, prompt) {
 // El motivo, en palabras del panel. Por tipo y estado del error, nunca por su mensaje.
 export function describeClaudeError(error) {
   if (error instanceof ClaudeFallback) return error.message;
+  if (error instanceof Anthropic.APIConnectionTimeoutError) return "Claude tardó demasiado en responder";
   if (error instanceof Anthropic.APIConnectionError) return "sin conexión con Claude";
   if (error instanceof Anthropic.APIError) {
     if (error.status === 402 || error.type === "billing_error") return "sin crédito en la Consola de Anthropic";
@@ -94,15 +97,20 @@ export function extractAIText(result) {
 
 // Escribe con el proveedor del bot. Devuelve { text, provider, fallback }: fallback es el motivo
 // por el que no escribió Claude cuando el bot estaba en Claude (null si no hubo vuelta).
-export async function writeWithAI({ env, cfg, prompt, maxTokens, makeClient = makeClaudeClient }) {
+// state: un objeto compartido por una tanda. Si Claude falla por la API o la red, el resto de la tanda
+// no lo vuelve a intentar (un rechazo o una respuesta vacía son de un texto concreto y no cuentan).
+export async function writeWithAI({ env, cfg, prompt, maxTokens, makeClient = makeClaudeClient, state = {} }) {
   const choice = chooseProvider(cfg, env);
   let fallback = choice.reason;
-  if (choice.provider === "claude") {
+  if (choice.provider === "claude" && state.claudeDown) {
+    fallback = state.claudeDown;
+  } else if (choice.provider === "claude") {
     try {
       const text = await askClaude(makeClient(env), cfg.claudeModel || CLAUDE_DEFAULT_MODEL, prompt);
       return { text, provider: "claude", fallback: null };
     } catch (error) {
       fallback = describeClaudeError(error);
+      if (!(error instanceof ClaudeFallback)) state.claudeDown = fallback;
     }
   }
   const text = await askWorkersAI(env, cfg.model, prompt, maxTokens);

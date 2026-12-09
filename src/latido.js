@@ -8,8 +8,10 @@ export async function sendHeartbeat(env, { fetchFn = fetch, timeoutMs = 5000 } =
   if (!/^https:\/\//i.test(String(url))) return { sent: false, reason: "HEARTBEAT_URL no es https" };
   try {
     const response = await fetchFn(String(url), { method: "GET", signal: AbortSignal.timeout(timeoutMs) });
+    await response.body?.cancel().catch(() => {});
     return { sent: response.ok, status: response.status };
   } catch (error) {
-    return { sent: false, reason: error?.name === "TimeoutError" ? "sin respuesta a tiempo" : `error: ${error?.message || error}` };
+    // Solo el tipo de error: el mensaje podría llevar la URL, que es secreta.
+    return { sent: false, reason: error?.name === "TimeoutError" ? "sin respuesta a tiempo" : `error de red (${error?.name || "Error"})` };
   }
 }

@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import Anthropic from "@anthropic-ai/sdk";
-import { chooseProvider, writeWithAI, isClaudeModel, CLAUDE_DEFAULT_MODEL } from "../src/ia.js";
+import { chooseProvider, writeWithAI, isClaudeModel, makeClaudeClient, CLAUDE_DEFAULT_MODEL } from "../src/ia.js";
 
 const KEY_ENV = { ANTHROPIC_API_KEY: "test-key-not-real" };
 
@@ -81,7 +81,7 @@ test("a Claude refusal falls back to Workers AI with a note", async () => {
 });
 
 test("an empty Claude answer falls back to Workers AI", async () => {
-  const claude = fakeClaude({ stop_reason: "max_tokens", stop_details: null, content: [{ type: "thinking", thinking: "" }] });
+  const claude = fakeClaude({ stop_reason: "end_turn", stop_details: null, content: [{ type: "thinking", thinking: "" }] });
   const out = await writeWithAI({ env: { ...KEY_ENV, AI: fakeWorkersAI() }, cfg: cfg(), prompt: "x", maxTokens: 2000, makeClient: claude.make });
   assert.equal(out.provider, "workers-ai");
   assert.match(out.fallback, /vac/i);
@@ -156,6 +156,48 @@ test("the real SDK sends the beta header, the fallbacks and low effort over the 
   assert.equal(sent[0].body.fallbacks, "default");
   assert.deepEqual(sent[0].body.output_config, { effort: "low" });
   assert.equal(sent[0].body.betas, undefined, "betas travel as a header, not in the body");
+});
+
+test("once Claude fails in a batch, the rest of the batch goes straight to Workers AI", async () => {
+  const claude = fakeClaude(() => { throw apiError(500, "api_error"); });
+  const state = {};
+  const env = { ...KEY_ENV, AI: fakeWorkersAI() };
+  const first = await writeWithAI({ env, cfg: cfg(), prompt: "x", maxTokens: 2000, makeClient: claude.make, state });
+  const second = await writeWithAI({ env, cfg: cfg(), prompt: "y", maxTokens: 2000, makeClient: claude.make, state });
+  assert.equal(claude.calls.length, 1);
+  assert.equal(first.provider, "workers-ai");
+  assert.equal(second.provider, "workers-ai");
+  assert.match(second.fallback, /no está disponible/);
+});
+
+test("a refusal is about one text: the next one still tries Claude", async () => {
+  let n = 0;
+  const claude = fakeClaude(() => (++n === 1 ? { stop_reason: "refusal", stop_details: null, content: [] } : ok("Second text by Claude.")));
+  const state = {};
+  const env = { ...KEY_ENV, AI: fakeWorkersAI() };
+  await writeWithAI({ env, cfg: cfg(), prompt: "x", maxTokens: 2000, makeClient: claude.make, state });
+  const second = await writeWithAI({ env, cfg: cfg(), prompt: "y", maxTokens: 2000, makeClient: claude.make, state });
+  assert.equal(claude.calls.length, 2);
+  assert.equal(second.provider, "claude");
+});
+
+test("a text cut by max_tokens is not used", async () => {
+  const claude = fakeClaude({ stop_reason: "max_tokens", stop_details: null, content: [{ type: "text", text: "Half a twe" }] });
+  const out = await writeWithAI({ env: { ...KEY_ENV, AI: fakeWorkersAI() }, cfg: cfg(), prompt: "x", maxTokens: 2000, makeClient: claude.make });
+  assert.equal(out.provider, "workers-ai");
+  assert.match(out.fallback, /cortad/);
+});
+
+test("a Claude timeout says so", async () => {
+  const claude = fakeClaude(() => { throw new Anthropic.APIConnectionTimeoutError(); });
+  const out = await writeWithAI({ env: { ...KEY_ENV, AI: fakeWorkersAI() }, cfg: cfg(), prompt: "x", maxTokens: 2000, makeClient: claude.make });
+  assert.match(out.fallback, /tardó/);
+});
+
+test("the Claude client waits at most 30 s per try", () => {
+  const client = makeClaudeClient({ ANTHROPIC_API_KEY: "test-key-not-real" });
+  assert.ok(client.timeout <= 30000, `timeout ${client.timeout}`);
+  assert.ok(client.maxRetries <= 1);
 });
 
 test("only well-formed Claude model ids are accepted in the panel", () => {

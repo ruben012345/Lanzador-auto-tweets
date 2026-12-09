@@ -19,15 +19,43 @@ const closes = [
 // X counts a link as 23 characters; the link goes on its own line.
 const withLinkLength = text => [...text].length + 1 + 23;
 
-test("the summary counts wins and losses of the last 24 h above the minimum size", () => {
+test("the summary counts every trade closed in the last 24 h, small ones included", () => {
   const s = summarizeCloses(closes, { now: NOW, windowHours: 24, minSol: 0.2 });
-  assert.equal(s.n, 3);
-  assert.equal(s.wins, 2);
+  assert.equal(s.n, 4);
+  assert.equal(s.wins, 3);
   assert.equal(s.losses, 1);
-  assert.equal(s.bestPct, 38.2);
-  assert.equal(s.worstPct, -21.5);
-  assert.equal(s.lastSig, "a");
-  assert.ok(Math.abs(s.sumSol - (0.191 - 0.086 + 0.12)) < 1e-9);
+  assert.equal(s.flat, 0);
+  assert.equal(s.lastSig, "e");
+  assert.ok(Math.abs(s.sumSol - (0.191 - 0.086 + 0.12 + 0.2)) < 1e-9);
+  assert.equal(s.until, NOW);
+});
+
+test("best and worst leave out trades below the minimum size, in both directions, and say how many", () => {
+  const s = summarizeCloses([...closes, close("f", -90, 0.01, 4)], { now: NOW, windowHours: 24, minSol: 0.2 });
+  assert.equal(s.bestPct, 38.2, "the +400% dust trade is not the best");
+  assert.equal(s.worstPct, -21.5, "the -90% dust trade is not the worst");
+  assert.equal(s.leftOutOfRange, 2);
+  assert.match(terminalFacts(s).join("\n"), /2 .*below 0\.2 SOL/);
+});
+
+test("trades at exactly zero are counted as flat", () => {
+  const s = summarizeCloses([close("a", 10, 1, 1), close("b", 0, 1, 2), close("c", -5, 1, 3)], { now: NOW, windowHours: 24, minSol: 0.2 });
+  assert.equal(s.flat, 1);
+  assert.match(terminalTweet(s, { language: "en" }), /1 flat/);
+});
+
+test("the tweet anchors the window to the time it was computed, so it stays true if it goes out later", () => {
+  const s = summarizeCloses(closes, { now: NOW, windowHours: 24, minSol: 0.2 });
+  assert.match(terminalTweet(s, { language: "en" }), /24h to 12:00 UTC/);
+  assert.match(terminalTweet(s, { language: "es" }), /24 h hasta 12:00 UTC/);
+});
+
+test("with only small trades the tweet has no best or worst", () => {
+  const s = summarizeCloses([close("a", 30, 0.05, 1), close("b", -10, 0.05, 2)], { now: NOW, windowHours: 24, minSol: 0.2 });
+  assert.equal(s.bestPct, null);
+  const t = terminalTweet(s, { language: "en" });
+  assert.doesNotMatch(t, /Best|worst/);
+  assert.match(t, /2 trades closed/);
 });
 
 test("no closed trades in the window: no summary", () => {
@@ -37,7 +65,7 @@ test("no closed trades in the window: no summary", () => {
 test("the terminal tweet shows wins and losses, says gross and gives the source", () => {
   const s = summarizeCloses(closes, { now: NOW, windowHours: 24, minSol: 0.2 });
   const t = terminalTweet(s, { language: "en" });
-  assert.match(t, /2 in profit/);
+  assert.match(t, /3 in profit/);
   assert.match(t, /1 at a loss/);
   assert.match(t, /gross/i);
   assert.match(t, /network fees/i);
@@ -65,14 +93,14 @@ test("a single trade reads naturally and still says gross and source", () => {
 test("the Spanish terminal tweet says bruto and gives the source", () => {
   const s = summarizeCloses(closes, { now: NOW, windowHours: 24, minSol: 0.2 });
   const t = terminalTweet(s, { language: "es" });
-  assert.match(t, /con pérdida/);
+  assert.match(t, /1 pierde/);
   assert.match(t, /bruto/);
   assert.match(t, /Fuente/);
   assert.match(t, /No es consejo de inversión/);
 });
 
 test("the terminal tweet fits in X with its link, even with extreme numbers", () => {
-  const big = { n: 999, wins: 500, losses: 499, sumSol: -12345.678, bestPct: 4999.9, worstPct: -100, lastSig: "z", windowHours: 24 };
+  const big = { n: 999, wins: 500, losses: 490, flat: 9, sumSol: -12345.678, bestPct: 4999.9, worstPct: -100, lastSig: "z", windowHours: 168, until: NOW };
   for (const language of ["en", "es"]) {
     const t = terminalTweet(big, { language });
     assert.ok(withLinkLength(t) <= 280, `${language}: ${withLinkLength(t)} > 280: ${t}`);

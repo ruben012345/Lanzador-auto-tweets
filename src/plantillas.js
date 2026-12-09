@@ -10,26 +10,31 @@
 
 const HOUR = 3600000;
 
-// Resumen de las operaciones cerradas en la ventana: todas, ganen o pierdan, con una compra de al menos minSol.
-// (pct < 5000 descarta datos rotos del historial, como antes.)
+// Resumen de TODAS las operaciones cerradas en la ventana, ganen o pierdan: el recuento y el total no filtran nada.
+// Solo el mejor y el peor % dejan fuera las compras de menos de minSol (en las dos direcciones): con una compra
+// diminuta el % no dice nada. Cuántas se dejaron fuera queda en los hechos del panel.
 export function summarizeCloses(closes, { now = Date.now(), windowHours = 24, minSol = 0 } = {}) {
   const since = now - windowHours * HOUR;
   const inWindow = (closes || [])
-    .filter(c => c.closeAt >= since && c.closeAt <= now && c.cost >= minSol && Number.isFinite(c.pct) && c.pct < 5000)
+    .filter(c => c.closeAt >= since && c.closeAt <= now && Number.isFinite(c.profit) && Number.isFinite(c.pct))
     .sort((a, b) => b.closeAt - a.closeAt);
   if (!inWindow.length) return null;
-  const pcts = inWindow.map(c => c.pct);
+  const sized = inWindow.filter(c => c.cost >= minSol).map(c => c.pct);
   return {
     n: inWindow.length,
     wins: inWindow.filter(c => c.profit > 0).length,
     losses: inWindow.filter(c => c.profit < 0).length,
+    flat: inWindow.filter(c => c.profit === 0).length,
     sumSol: inWindow.reduce((sum, c) => sum + c.profit, 0),
-    bestPct: Math.max(...pcts),
-    worstPct: Math.min(...pcts),
+    bestPct: sized.length ? Math.max(...sized) : null,
+    worstPct: sized.length ? Math.min(...sized) : null,
+    leftOutOfRange: inWindow.length - sized.length,
+    minSol,
     lastSig: inWindow[0].sig,
     lastPct: inWindow[0].pct,
     lastSol: inWindow[0].profit,
-    windowHours
+    windowHours,
+    until: now
   };
 }
 
@@ -41,36 +46,48 @@ const signed = (value, digits, es) => {
 const pct = (value, es) => `${signed(value, 1, es)}${es ? " %" : "%"}`;
 const sol = (value, es) => signed(value, 3, es);
 
+// La hora a la que se calcularon las cifras: el tweet puede salir más tarde y sigue siendo cierto.
+const hhmm = ms => new Date(ms).toISOString().slice(11, 16);
+const hasRange = stats => stats.bestPct !== null && stats.bestPct !== undefined;
+
 // El tweet del terminal en vivo (sin el enlace: el bot lo añade en otra línea y es la fuente).
 export function terminalTweet(stats, { language = "en" } = {}) {
   const es = language === "es";
   const h = stats.windowHours || 24;
+  const at = hhmm(stats.until ?? Date.now());
   if (es) {
-    const head = `Terminal en vivo de StayLiquid, ${h} h:`;
+    const head = `StayLiquid en vivo, ${h} h hasta ${at} UTC:`;
     const tail = "Fuente: historial público del bot. No es consejo de inversión.";
     if (stats.n === 1) {
-      const how = stats.lastSol > 0 ? "con ganancia" : stats.lastSol < 0 ? "con pérdida" : "sin ganancia ni pérdida";
-      return `${head} 1 operación cerrada ${how}: ${pct(stats.lastPct, true)} (${sol(stats.lastSol, true)} SOL bruto, sin comisiones de red). ${tail}`;
+      const how = stats.lastSol > 0 ? "con ganancia" : stats.lastSol < 0 ? "con pérdida" : "a cero";
+      return `${head} 1 operación cerrada ${how}: ${pct(stats.lastPct, true)} (${sol(stats.lastSol, true)} SOL, bruto sin comisiones de red). ${tail}`;
     }
-    return `${head} ${stats.n} operaciones cerradas, ${stats.wins} con ganancia y ${stats.losses} con pérdida. ` +
-      `Total ${sol(stats.sumSol, true)} SOL bruto (sin comisiones de red). Mejor ${pct(stats.bestPct, true)}, peor ${pct(stats.worstPct, true)}. ${tail}`;
+    const counts = [`${stats.wins} ${stats.wins === 1 ? "gana" : "ganan"}`, `${stats.losses} ${stats.losses === 1 ? "pierde" : "pierden"}`];
+    if (stats.flat) counts.push(`${stats.flat} a cero`);
+    const range = hasRange(stats) ? ` Mejor ${pct(stats.bestPct, true)}, peor ${pct(stats.worstPct, true)}.` : "";
+    return `${head} ${stats.n} operaciones cerradas (${counts.join(", ")}). ` +
+      `Total ${sol(stats.sumSol, true)} SOL, bruto sin comisiones de red.${range} ${tail}`;
   }
-  const head = `StayLiquid live terminal, last ${h}h:`;
+  const head = `StayLiquid live terminal, ${h}h to ${at} UTC:`;
   const tail = "Source: the bot's public trade history. Not investment advice.";
   if (stats.n === 1) {
     const how = stats.lastSol > 0 ? "in profit" : stats.lastSol < 0 ? "at a loss" : "flat";
     return `${head} 1 trade closed ${how}: ${pct(stats.lastPct)} (${sol(stats.lastSol)} SOL, gross: before network fees). ${tail}`;
   }
-  return `${head} ${stats.n} trades closed, ${stats.wins} in profit, ${stats.losses} at a loss. ` +
-    `Total ${sol(stats.sumSol)} SOL, gross (before network fees). Best ${pct(stats.bestPct)}, worst ${pct(stats.worstPct)}. ${tail}`;
+  const flat = stats.flat ? `, ${stats.flat} flat` : "";
+  const range = hasRange(stats) ? ` Best ${pct(stats.bestPct)}, worst ${pct(stats.worstPct)}.` : "";
+  return `${head} ${stats.n} trades closed, ${stats.wins} in profit, ${stats.losses} at a loss${flat}. ` +
+    `Total ${sol(stats.sumSol)} SOL, gross (before network fees).${range} ${tail}`;
 }
 
 // Lo que el panel enseña junto al tweet, y lo que hace falta para rehacerlo (la línea «stats:»).
 export function terminalFacts(stats) {
   return [
-    `Live terminal, last ${stats.windowHours}h: ${stats.n} closed trades (${stats.wins} in profit, ${stats.losses} at a loss)`,
-    `Total ${sol(stats.sumSol)} SOL, gross: swap amounts before Solana network fees`,
-    `Best ${pct(stats.bestPct)}, worst ${pct(stats.worstPct)}`,
+    `Live terminal, ${stats.windowHours}h to ${hhmm(stats.until ?? Date.now())} UTC: ${stats.n} closed trades (${stats.wins} in profit, ${stats.losses} at a loss, ${stats.flat || 0} flat)`,
+    `Total ${sol(stats.sumSol)} SOL, gross: swap amounts before Solana network fees, every closed trade counted`,
+    hasRange(stats)
+      ? `Best ${pct(stats.bestPct)}, worst ${pct(stats.worstPct)}; ${stats.leftOutOfRange || 0} trade(s) below ${stats.minSol} SOL left out of best and worst only`
+      : `No best or worst: every trade was below ${stats.minSol} SOL`,
     "Source: the bot's public trade history (stayliquid.tech/api/copy/history)",
     `stats: ${JSON.stringify(stats)}`
   ];

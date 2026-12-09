@@ -12,6 +12,15 @@ const blocked = [
   ["Copy every trade with your own limits", /copy the bot/],
   ["Copy its trades in one click", /copy the bot/],
   ["Cópialo en directo en StayLiquid", /copy the bot/],
+  ["Copy trade with StayLiquid today", /copy the bot/],
+  ["copy our trades live", /copy the bot/],
+  ["copy-trade the bot", /copy the bot/],
+  ["Mirror the bot's trades", /copy the bot/],
+  ["Copia nuestras operaciones", /copy the bot/],
+  ["Auto Copy is live", /Auto Copy/],
+  ["Non-custodial by design", /custodia/],
+  ["We don't hold your funds", /never holds your funds/],
+  ["StayLiquid does not touch your money", /never holds your funds/],
   ["Non-custodial: StayLiquid never holds your funds.", /never holds your funds/],
   ["StayLiquid never holds user funds", /never holds your funds/],
   ["StayLiquid nunca custodia tus fondos", /never holds your funds/],
@@ -37,7 +46,10 @@ const allowed = [
   "In the manual copy, each order is signed by the user in their own wallet.",
   "Bitcoin ETF flows turn positive as SOL reclaims $200.",
   "Past results don't predict future ones.",
-  "Memecoins are volatile: you can lose what you put in."
+  "Memecoins are volatile: you can lose what you put in.",
+  "There is no risk of delisting, the exchange says.",
+  "Deposits guaranteed by the FDIC stay safe, regulators say.",
+  "Follow the bot live on the terminal"
 ];
 
 for (const text of allowed) {
