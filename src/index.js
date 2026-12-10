@@ -1186,7 +1186,8 @@ async function writeTweet(env, bot, cfg, item, withLink, ai = newAIBatch()) {
     text = stripBareDomains(tidyAIText(out.text));
     if (bot === "stayliquid") text = scrubOtherBrands(text);
     problems = bot === "stayliquid" ? brakeProblems(text) : [];
-    if (problems.length && text.length >= 20) broken = new BrakeError(text, problems);
+    // También si es corto: así queda en Errores, su clave usada, y la siguiente vuelta no vuelve a pagar por él.
+    if (problems.length) broken = new BrakeError(text, problems);
     if (text.length >= 20 && !problems.length) break;
   }
   if (text.length >= 20 && !problems.length) broken = null;

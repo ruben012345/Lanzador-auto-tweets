@@ -117,6 +117,20 @@ test("brakes broken first and an empty answer next still keeps the text in Error
   assert.match(stored[0].text, /copy the bot/);
 });
 
+test("a short text that breaks the brakes, then an empty answer, is kept in Errores and not paid for again", async () => {
+  rssItems = [NEWS];
+  aiAnswers = ["Copy the bot now", ""];   // under 20 characters
+  await api("/api/generate", { count: 1, mode: "manual", topic: "crypto" });
+  assert.equal(aiCalls, 2);
+  const stored = rows("SELECT status, text FROM tweets");
+  assert.equal(stored.length, 1, "the short broken text was not kept, so its article stays free");
+  assert.equal(stored[0].status, "error");
+  assert.match(stored[0].text, /Copy the bot/);
+
+  await api("/api/generate", { count: 1, mode: "manual", topic: "crypto" });
+  assert.equal(aiCalls, 2, "the same article went back to the AI");
+});
+
 test("an old trades tweet waiting by hand does not block the live terminal", async () => {
   insertTweet({ text: "StayLiquid bot closed a +40% trade, copy it now", articleUrl: "stayliquid:trade:old1", topic: "trades" });
   const now = Date.now();
