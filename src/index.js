@@ -890,14 +890,16 @@ async function collectMaterial(env, bot, cfg, topicFilter) {
   return topicFilter ? items.filter(i => i.topic === topicFilter) : items;
 }
 
-// Quita las noticias que la otra cuenta ya usó, o que hablan de una moneda que la otra cuenta tocó en las últimas 24 h.
+// Quita las noticias que la otra cuenta ya usó, o que hablan de una moneda que la otra cuenta tiene en cola
+// (por vieja que sea) o tocó en las últimas 24 h.
 async function freeOfOtherBot(env, bot, articles) {
   if (!articles.length) return articles;
   const other = bot === "void" ? "stayliquid" : "void";
   const since = new Date(Date.now() - 24 * 3600000).toISOString();
   const rows = await env.DB.prepare(
-    "SELECT article_url, article_title FROM tweets WHERE bot=? AND created_at >= ? AND article_url LIKE 'http%'"
-  ).bind(other, since).all();
+    `SELECT article_url, article_title FROM tweets WHERE bot=? AND article_url LIKE 'http%'
+       AND (status IN ('pending','sending') OR created_at >= ? OR published_at >= ?)`
+  ).bind(other, since, since).all();
   const usedLinks = new Set((rows.results || []).map(r => r.article_url));
   const usedCoins = new Set((rows.results || []).flatMap(r => [...coinsIn(r.article_title)]));
   const usedEver = await usedKeys(env, other, articles.map(a => a.url));

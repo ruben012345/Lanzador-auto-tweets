@@ -181,6 +181,16 @@ test("VOID takes the rest of crypto but never memecoin news", async () => {
   assert.ok(!links.includes(MEME_NEWS.link), "VOID took the memecoin story");
 });
 
+test("a coin still waiting in the other account's queue counts, however old the tweet is", async () => {
+  DB.sql.prepare(
+    "INSERT INTO tweets(bot, text, mode, status, article_url, article_title, topic, created_at) VALUES('void', 'x', 'auto', 'pending', ?, ?, 'crypto', ?)"
+  ).run("https://noticierovoid.com/news/sol-old", "Solana ETF approved", new Date(Date.now() - 30 * 3600000).toISOString());
+  rssItems = [{ title: "Solana memecoins: Pepe clones flood the chain", link: "https://noticierovoid.com/news/sol-memes", description: "Memecoin launches." }];
+  aiAnswers = [OK_TEXT];
+  await api("/api/generate", { count: 4, mode: "manual", topic: "memecoins" });
+  assert.equal(rows("SELECT id FROM tweets WHERE bot='stayliquid'").length, 0, "StayLiquid took a coin VOID still has queued");
+});
+
 test("never the same coin on the same day in both accounts", async () => {
   DB.sql.prepare(
     "INSERT INTO tweets(bot, text, mode, status, article_url, article_title, topic, created_at) VALUES('void', 'x', 'auto', 'published', ?, ?, 'crypto', ?)"
