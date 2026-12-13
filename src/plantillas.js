@@ -102,15 +102,20 @@ export function statsFromFacts(summary) {
 
 export const PROMO_ANGLES = [
   "Explain what StayLiquid is in one punchy line and invite people to watch the bot trade live on the terminal.",
-  "Mention that every buy and sell of the bot appears on the live terminal, wins and losses, fully transparent.",
+  "Mention that every buy and sell of the bot appears on the live terminal: every trade, fully public.",
   "Explain how the manual copy works: each order is signed by the user in their own wallet.",
-  "Invite Solana memecoin traders to watch the live terminal and judge the bot by its full public record, losses included."
+  "Invite Solana memecoin traders to watch the live terminal and judge the bot by its record: every trade, fully public."
 ];
+
+// El tweet del terminal está apagado (Víctor y la G1, 12-dic): no se publica ninguna pérdida. Vuelve, solo con
+// ganancias, cuando un PR en la oficina cambie la regla 4 de AGENTS.md con el OK de otro socio; entonces cambian
+// la plantilla y los frenos, con sus pruebas.
+export const TERMINAL_ON = false;
 
 export function promoFacts({ angle, recent = [] }) {
   return [
     "StayLiquid is a live terminal for Solana memecoins: every buy and sell of the StayLiquid trading bot appears on-chain, in real time.",
-    "The terminal shows every trade of the bot, wins and losses, not only the good ones.",
+    "The terminal shows every trade of the bot: every trade, fully public.",
     "In the manual copy, each order is signed by the user in their own wallet.",
     "Memecoins are very volatile: people can lose what they put in.",
     `Angle for this tweet: ${angle}`,

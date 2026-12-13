@@ -9,7 +9,8 @@ import { DurableObject } from "cloudflare:workers";
 import APP_HTML from "./app.html";
 import { writeWithAI, isClaudeModel, CLAUDE_DEFAULT_MODEL, PROVIDERS } from "./ia.js";
 import { brakeProblems, hasLink, stripBareDomains, BrakeError } from "./frenos.js";
-import { summarizeCloses, terminalTweet, terminalFacts, statsFromFacts, promoFacts, PROMO_ANGLES, SL_PROMPT_RULES } from "./plantillas.js";
+import { summarizeCloses, terminalTweet, terminalFacts, statsFromFacts, promoFacts, PROMO_ANGLES, SL_PROMPT_RULES, TERMINAL_ON } from "./plantillas.js";
+import { coinsIn, clashes } from "./reparto.js";
 import { sendHeartbeat } from "./latido.js";
 
 const VERSION = "10.3.0";
@@ -99,9 +100,9 @@ const BOTS = {
     prefix: "stayliquid:",
     env: { key: "SL_X_CONSUMER_KEY", secret: "SL_X_CONSUMER_SECRET", token: "SL_X_ACCESS_TOKEN", tokenSecret: "SL_X_ACCESS_TOKEN_SECRET" },
     topics: {
-      trades: { label: "Terminal en vivo (ganancias y pérdidas)", emoji: "📊" },
+      trades: { label: "Operaciones del bot (apagado hasta que cambie la regla 4)", emoji: "📊" },
       memecoins: { label: "Noticias de memecoins", emoji: "🐸" },
-      crypto: { label: "Noticias cripto", emoji: "🪙" },
+      crypto: { label: "Noticias cripto (las publica el Noticiero VOID)", emoji: "🪙" },
       promo: { label: "Promoción de StayLiquid", emoji: "📣" }
     },
     defaults: {
@@ -109,7 +110,7 @@ const BOTS = {
       monthlyBudgetEur: 10,
       minMinutesBetween: 60,
       aiProvider: "claude",
-      topicPlan: { trades: 3, memecoins: 2, crypto: 2, promo: 1 },
+      topicPlan: { trades: 0, memecoins: 2, crypto: 0, promo: 1 },   // G1, 12-dic: sin operaciones y sin cripto general
       appUrl: "https://stayliquid.tech",
       historyUrl: "https://stayliquid.tech/api/copy/history",
       terminalHours: 24,         // el tweet del terminal resume todas las operaciones cerradas en estas horas
@@ -862,17 +863,21 @@ async function collectMaterial(env, bot, cfg, topicFilter) {
   const wants = t => !topicFilter || topicFilter === t;
   let items = [];
 
+  // G1, 12-dic: las noticias de memecoins son de StayLiquid y el resto de cripto del Noticiero VOID; y nunca la
+  // misma noticia ni la misma moneda el mismo día en las dos cuentas.
+  const isMemeStory = a => classifyTopic(a.title, a.description) === "crypto" && isMemeNews(a.title, a.description);
   if (bot === "void") {
-    items = (await fetchArticles(env, cfg)).map(a => ({ ...a, key: a.url, topic: classifyTopic(a.title, a.description) }));
+    const free = await freeOfOtherBot(env, bot, await fetchArticles(env, cfg));
+    items = free.filter(a => !isMemeStory(a)).map(a => ({ ...a, key: a.url, topic: classifyTopic(a.title, a.description) }));
   } else {
-    if (wants("memecoins") || wants("crypto")) {
-      for (const a of await fetchArticles(env, cfg)) {
-        if (classifyTopic(a.title, a.description) !== "crypto") continue;
+    if (wants("memecoins")) {
+      for (const a of await freeOfOtherBot(env, bot, await fetchArticles(env, cfg))) {
+        if (!isMemeStory(a)) continue;
         // En StayLiquid el único enlace permitido es la web de StayLiquid, también en las noticias.
-        items.push({ ...a, key: a.url, url: cfg.appUrl, topic: isMemeNews(a.title, a.description) ? "memecoins" : "crypto" });
+        items.push({ ...a, key: a.url, url: cfg.appUrl, topic: "memecoins" });
       }
     }
-    if (wants("trades")) {
+    if (wants("trades") && TERMINAL_ON) {
       try {
         items.push(...await fetchTerminalSummary(env, bot, cfg));
       } catch (error) {
@@ -883,6 +888,20 @@ async function collectMaterial(env, bot, cfg, topicFilter) {
   }
 
   return topicFilter ? items.filter(i => i.topic === topicFilter) : items;
+}
+
+// Quita las noticias que la otra cuenta ya usó, o que hablan de una moneda que la otra cuenta tocó en las últimas 24 h.
+async function freeOfOtherBot(env, bot, articles) {
+  if (!articles.length) return articles;
+  const other = bot === "void" ? "stayliquid" : "void";
+  const since = new Date(Date.now() - 24 * 3600000).toISOString();
+  const rows = await env.DB.prepare(
+    "SELECT article_url, article_title FROM tweets WHERE bot=? AND created_at >= ? AND article_url LIKE 'http%'"
+  ).bind(other, since).all();
+  const usedLinks = new Set((rows.results || []).map(r => r.article_url));
+  const usedCoins = new Set((rows.results || []).flatMap(r => [...coinsIn(r.article_title)]));
+  const usedEver = await usedKeys(env, other, articles.map(a => a.url));
+  return articles.filter(a => !usedLinks.has(a.url) && !usedEver.has(a.url) && !clashes(coinsIn(a.title), usedCoins));
 }
 
 // El terminal en vivo: resumen de las operaciones cerradas del bot, ganen o pierdan (historial público de
@@ -1446,6 +1465,12 @@ async function getConfig(env, bot) {
   try { stored = row ? JSON.parse(row.value) : {}; } catch {}
   const cfg = { ...defaults, ...stored, bot };
   cfg.topicPlan = Object.fromEntries(Object.keys(BOTS[bot].topics).map(k => [k, Number(stored.topicPlan?.[k] ?? defaults.topicPlan[k]) || 0]));
+  // G1, 12-dic: StayLiquid no tuitea operaciones (hasta la regla 4) ni cripto general (es del Noticiero VOID),
+  // aunque los Ajustes guardados digan otra cosa.
+  if (bot === "stayliquid") {
+    if (!TERMINAL_ON) cfg.topicPlan.trades = 0;
+    cfg.topicPlan.crypto = 0;
+  }
   cfg.maxPerDay = planTotal(bot, cfg.topicPlan); // el máximo diario es la suma del plan
   return cfg;
 }
@@ -1455,7 +1480,7 @@ async function saveConfig(env, bot, patch) {
   await env.DB.prepare(
     "INSERT INTO tw_config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
   ).bind(configKey(bot), JSON.stringify(next)).run();
-  return { ...next, bot };
+  return getConfig(env, bot);   // lo que de verdad rige: con los temas que fija la G1 y el máximo diario al día
 }
 
 function validateConfig(bot, body) {

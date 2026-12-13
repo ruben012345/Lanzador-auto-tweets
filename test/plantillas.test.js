@@ -129,6 +129,12 @@ test("the promo facts no longer say StayLiquid never holds your funds, and say t
   }
 });
 
+test("the promo says «every trade, fully public», never wins and losses (Jorge, G1 12-dic)", () => {
+  const all = [...PROMO_ANGLES, ...promoFacts({ angle: "", recent: [] })].join("\n");
+  assert.doesNotMatch(all, /wins and losses|losses included|not only the good ones/i);
+  assert.match(all, /every trade, fully public/);
+});
+
 test("no promo angle invites people to copy or cites profit figures", () => {
   for (const angle of PROMO_ANGLES) {
     assert.doesNotMatch(angle, /\bcopy (it|the bot|each trade)\b/i);
