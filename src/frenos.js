@@ -25,7 +25,48 @@ export function stripBareDomains(text) {
   })).join("");
 }
 
+// Cifras de ganancia (regla 4: sin testimonios de ganancias ni promesas de rentabilidad). Solo las atribuidas a
+// operaciones, usuarios, al bot o a una llamada: los datos de mercado de un token (precio, capitalización, volumen,
+// «up 12% in 24h») son noticia y pasan.
+const MULT = "(?:\\d[\\d.,]*x|x\\d+)\\b";
+const PCT = "\\d[\\d.,]*\\s?%";
+const MONEY = `(?:[$€]\\s?\\d[\\d.,]*\\s?[kmb]?\\b|\\d[\\d.,]*\\s?(?:[$€]|(?:SOL|USDC|USD|dollars|euros|d[oó]lares)\\b)|${MULT})`;
+const FIG = `\\+?\\s?(?:${MONEY}|${PCT})`;
+// «makes a $10M market cap debut», «made $2M in fees»: la cifra es del mercado, no una ganancia.
+const NOT_MARKET = "(?![\\d.,]*\\s?[kmb]?\\s*(?:market[\\s-]?cap|mcap|volume|liquidity|in\\s+(?:fees|volume|liquidity)|(?:buy|bet|purchase|burn)\\b))";
+const FILLER = "(?:(?:a|an|over|about|nearly|around|another)\\s+){0,2}";
+const gain = source => new RegExp(source, "i");
+
+const GAIN_PATTERNS = [
+  /\b(?:pnl|p&l|roi)\b/i,
+  /\bprofits?\s+of\b/i,
+  // «made $3k», «banked 12 SOL»
+  gain(`\\b(?:made|makes|making|earned|earns|netted|nets|pocketed|pockets|banked|banks|banking|bagged|bagging|cashed\\s+out|locked\\s+in|booked)\\s+${FILLER}${FIG}${NOT_MARKET}`),
+  // «turned $500 into $20k»
+  gain(`\\bturn(?:s|ed|ing)?\\s+${FIG}\\s+into\\b`),
+  // «+250 % on our call», «10x from the signal»
+  gain(`${FIG}(?:\\s+in\\s+(?:\\w+\\s+){0,2}?(?:minutes?|hours?|days?|weeks?))?\\s+(?:(?:up|gains?|profit)\\s+)?(?:on|from|with|off|via|thanks\\s+to|following|copying)\\s+(?:(?:our|the|this|that|a|one|my|its)\\s+(?:\\w+\\s+)?)?(?:call|signal|trade|bot|alert|tip|entry|pick|stayliquid)s?\\b(?!\\s+(?:volume|war))`),
+  // «the bot is up 300%», «our call did 5x», «users are up 40%»
+  gain(`\\b(?:bot|stayliquid|call|signal|(?:a|this|one|our)\\s+(?:trader|user|member)|users|members|followers|we|I)(?:'s|'re|'ve)?\\s+(?:(?:is|are|was|were|has|have|just|already|now)\\s+){0,2}(?:up|hit|hits|did|does|closed|closes|returned|returns|delivered|delivers|printed|prints|gained|gains|made|makes|won|wins)\\s+${FILLER}${FIG}${NOT_MARKET}`),
+  // «+250% gains for our followers», «best trade of the week: +80%», «our call: 10x»
+  gain(`${FIG}\\s+(?:gains?|profits?)\\s+for\\s+(?:(?:our|the)\\s+)?(?:followers|members|users)\\b`),
+  gain(`\\b(?:best|winning)\\s+(?:trade|call)\\b[^.!?\\n]{0,30}?${FIG}`),
+  gain(`\\b(?:our|the\\s+bot's)\\s+(?:call|trade|signal)s?\\s*:\\s*${FIG}`),
+  // «a +40% trade», «180% profit», «Profits: +3 SOL». Un importe sin signo delante de «trade» es su tamaño, no una ganancia.
+  gain(`(?:${PCT}|${MULT}|\\+\\s?${MONEY})[\\s-]+(?:(?:gross|net)\\s+)?(?:trade(?!\\s+(?:volume|war))|call(?!\\s+option))s?\\b`),
+  gain(`${FIG}[\\s-]+(?:(?:gross|net)\\s+)?(?:win|winner|profit|return|payday)s?\\b`),
+  gain(`\\bprofits?\\s*(?::|hits?|reach(?:es|ed)?)\\s*${FIG}`),
+  // Lo mismo en español
+  gain(`\\b(?:bot|señal|llamada|usuarios?)\\s+(?:(?:ya|ha|han)\\s+)?(?:ganó|ganaron|ganado|gana|sube|subió|lleva|hizo|logró)\\s+(?:un\\s+)?${FIG}`),
+  gain(`\\bganamos\\s+(?:un\\s+)?${FIG}`),
+  gain(`\\b(?:gan[óo]|ganamos|ganaron|sac[óo]|sacamos|sacaron|se\\s+llev[óo]|embols[óo]|convirti[óo])\\s+(?:(?:unos|casi|m[aá]s\\s+de|otros)\\s+)?\\+?\\s?${MONEY}`),
+  gain(`${FIG}\\s+(?:en|con|de|gracias\\s+a)\\s+(?:nuestra|nuestro|la|el|esta|este|una|un)\\s+(?:señal|llamada|operaci[oó]n|bot|alerta|entrada)`),
+  gain(`\\b(?:ganancias?|beneficios?|rentabilidad(?:es)?)\\s+(?:del?\\s+)?${FIG}`),
+  gain(`${FIG}\\s+de\\s+(?:ganancia|beneficio|rentabilidad)`)
+];
+
 const RULES = [
+  { why: "cifra de ganancias atribuida a operaciones, usuarios, al bot o a una llamada (regla 4)", patterns: GAIN_PATTERNS },
   {
     why: "invita a copiar el bot («copy the bot»)",
     patterns: [

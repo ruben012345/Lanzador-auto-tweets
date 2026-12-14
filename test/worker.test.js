@@ -6,7 +6,8 @@ import { register } from "node:module";
 import { fakeD1 } from "./helpers/d1.js";
 
 register("./helpers/loader.mjs", import.meta.url);
-const worker = (await import("../src/index.js")).default;
+const { default: worker, Ticker, computeCloses } = await import("../src/index.js");
+const { summarizeCloses, terminalFacts } = await import("../src/plantillas.js");
 
 const DB = fakeD1();              // one database: the Worker creates its tables once per module
 const TOKEN = "test-admin-token";
@@ -212,14 +213,15 @@ test("an old AI trades tweet is not published", async () => {
   insertTweet({ text: "StayLiquid bot closed a +40% trade today", articleUrl: "stayliquid:trade:old3", topic: "trades" });
   const out = await api(`/api/tweets/${lastId()}/publish`);
   assert.equal(out.ok, false);
-  assert.match(out.error, /antes de la plantilla del terminal/);
+  assert.match(out.error, /operaciones está apagado/);
 });
 
 test("a hand-written tweet in the trades topic is not taken for an old AI trades tweet", async () => {
   const created = await api("/api/tweets/create", { text: "The live terminal shows every trade of the bot, wins and losses.", mode: "manual", topic: "trades" });
   assert.equal(created.ok, true, created.error);
-  const out = await api(`/api/tweets/${lastId()}/publish`);
-  assert.doesNotMatch(out.error || "", /antes de la plantilla del terminal/);
+  const out = await api(`/api/tweets/${lastId()}/publish`, {}, "stayliquid", X_ENV);
+  assert.equal(out.ok, true, out.error);
+  assert.equal(xPosts.length, 1);
 });
 
 test("an old trades tweet edited by hand can go out: «edit it» is a real way out", async () => {
@@ -227,8 +229,9 @@ test("an old trades tweet edited by hand can go out: «edit it» is a real way o
   const id = lastId();
   const edited = await api(`/api/tweets/${id}/edit`, { text: "The live terminal shows every trade of the bot, wins and losses." });
   assert.equal(edited.ok, true, edited.error);
-  const out = await api(`/api/tweets/${id}/publish`);
-  assert.doesNotMatch(out.error || "", /antes de la plantilla del terminal/);
+  const out = await api(`/api/tweets/${id}/publish`, {}, "stayliquid", X_ENV);
+  assert.equal(out.ok, true, out.error);
+  assert.equal(xPosts.length, 1);
 });
 
 test("publishing sends one heartbeat after the tweet is on X", async () => {
@@ -259,14 +262,101 @@ test("without HEARTBEAT_URL publishing works and sends no heartbeat", async () =
 });
 
 test("rewriting pending tweets skips one that cannot be rewritten and does the rest", async () => {
-  insertTweet({ text: "El bot de StayLiquid cerró una operación con ganancia para los que la copian", articleUrl: "stayliquid:trade:old2", topic: "trades" });
+  insertTweet({ text: "Las memecoins suben otra vez según los datos del lunes para los que las siguen", articleUrl: MEME_NEWS.link, topic: "memecoins", summary: "Memecoins rally." });
   insertTweet({ text: "Las entradas en los ETF de bitcoin suben otra vez según los datos del lunes", articleUrl: NEWS.link, topic: "crypto", summary: "Crypto funds saw inflows." });
-  aiAnswers = ["Bitcoin ETF inflows keep rising this week as crypto funds add more."];
+  aiAnswers = [BREAKS_BRAKES, BREAKS_BRAKES, "Bitcoin ETF inflows keep rising this week as crypto funds add more."];
   const out = await api("/api/rewrite-pending");
   assert.equal(out.ok, true, out.error);
   assert.equal(out.done, 1);
+  assert.equal(out.skipped, 1);
   const news = rows(`SELECT text FROM tweets WHERE article_url='${NEWS.link}'`)[0];
   assert.match(news.text, /^Bitcoin ETF inflows/);
-  const old = rows("SELECT text FROM tweets WHERE article_url='stayliquid:trade:old2'")[0];
-  assert.match(old.text, /^El bot de StayLiquid/);
+  const kept = rows(`SELECT text FROM tweets WHERE article_url='${MEME_NEWS.link}'`)[0];
+  assert.match(kept.text, /^Las memecoins/);
+});
+
+// A trades tweet queued before the terminal was switched off: it carries its «stats:» line.
+const TERMINAL_TEXT = "StayLiquid live terminal, 24h: 2 trades closed, 1 in profit, 1 at a loss.\nhttps://stayliquid.tech";
+function queueTerminalTweet({ text = TERMINAL_TEXT, mode = "manual", status = "pending" } = {}) {
+  const stats = summarizeCloses(computeCloses(CLOSES()), { now: Date.now(), windowHours: 24, minSol: 0.2 });
+  insertTweet({ text, mode, status, articleUrl: `stayliquid:terminal:sig-${Math.random()}`, topic: "trades", summary: terminalFacts(stats).join("\n") });
+  return lastId();
+}
+const row = id => rows(`SELECT * FROM tweets WHERE id=${id}`)[0];
+
+test("a queued terminal tweet with its stats line never reaches X while the terminal is off", async () => {
+  const id = queueTerminalTweet();
+  const out = await api(`/api/tweets/${id}/publish`, {}, "stayliquid", X_ENV);
+  assert.equal(xPosts.length, 0, "a trades tweet reached X");
+  assert.equal(out.ok, false);
+  assert.equal(row(id).status, "error", "not marked as blocked");
+  assert.match(row(id).error, /^No se publica: el tweet de operaciones está apagado/);
+  assert.equal(row(id).text, TERMINAL_TEXT);
+  assert.match(rows("SELECT message FROM tw_log WHERE level='warn'").map(r => r.message).join(" | "), /operaciones está apagado/);
+});
+
+test("the automatic clock does not publish a queued terminal tweet either, and marks it", async () => {
+  await api("/api/config", { windowStart: 0, windowEnd: 24, minMinutesBetween: 0 });
+  await api("/api/autopilot", { on: true });
+  DB.sql.prepare("INSERT OR REPLACE INTO tw_config(key, value) VALUES('stayliquid:nextGenerationCheck', ?)").run(String(Date.now() + 3600000));
+  const id = queueTerminalTweet({ mode: "auto" });
+  DB.sql.prepare("UPDATE tweets SET scheduled_at=? WHERE id=?").run(new Date(Date.now() - 60000).toISOString(), id);
+  const clock = new Ticker();
+  clock.env = { DB, AI, ...X_ENV };
+  clock.ctx = { storage: { setAlarm: async () => {}, put: async () => {} } };
+  await clock.alarm();
+  assert.equal(xPosts.length, 0, "a trades tweet reached X");
+  assert.equal(row(id).status, "error");
+  assert.match(row(id).error, /operaciones está apagado/);
+});
+
+test("Rewrite does not regenerate a trades tweet while the terminal is off", async () => {
+  const id = queueTerminalTweet({ text: "old words" });
+  const out = await api(`/api/tweets/${id}/rewrite`);
+  assert.equal(out.ok, false, "the trades tweet was regenerated");
+  assert.match(out.error, /operaciones está apagado/);
+  assert.equal(row(id).text, "old words");
+  assert.equal(aiCalls, 0);
+});
+
+test("Rewrite pending leaves trades tweets alone, and they do not use up the tries of a click", async () => {
+  const spanish = "El bot de StayLiquid cerró una operación con ganancia para los que la siguen";
+  const blocked = Array.from({ length: 6 }, () => queueTerminalTweet({ text: spanish, status: "error" }));
+  insertTweet({ text: "Las entradas en los ETF de bitcoin suben otra vez según los datos del lunes", articleUrl: NEWS.link, topic: "memecoins", summary: "Crypto funds saw inflows." });
+  aiAnswers = ["Bitcoin ETF inflows keep rising this week as crypto funds add more."];
+  const out = await api("/api/rewrite-pending");
+  assert.equal(out.ok, true, out.error);
+  assert.equal(out.done, 1, "the trades tweets hid the news tweet");
+  assert.equal(out.remaining, 0);
+  for (const id of blocked) assert.equal(row(id).text, spanish);
+});
+
+test("saving a blocked trades tweet without changing it does not release it", async () => {
+  const id = queueTerminalTweet();
+  const saved = await api(`/api/tweets/${id}/edit`, { text: TERMINAL_TEXT });
+  assert.equal(saved.ok, true, saved.error);
+  await api(`/api/tweets/${id}/publish`, {}, "stayliquid", X_ENV);
+  assert.equal(xPosts.length, 0, "a trades tweet reached X");
+});
+
+test("a terminal tweet rewritten by a person becomes hand-written and can go out", async () => {
+  const id = queueTerminalTweet();
+  await api(`/api/tweets/${id}/edit`, { text: "The live terminal shows every trade of the bot: every trade, fully public." });
+  const out = await api(`/api/tweets/${id}/publish`, {}, "stayliquid", X_ENV);
+  assert.equal(out.ok, true, out.error);
+  assert.equal(xPosts.length, 1);
+});
+
+test("an AI news text with a gain figure is not queued, and a hand-written one is not published", async () => {
+  rssItems = [MEME_NEWS];
+  aiAnswers = ["Memecoins are wild today: we made $3k from the signal before lunch."];
+  await api("/api/generate", { count: 1, mode: "manual", topic: "memecoins" });
+  const stored = rows("SELECT status, error FROM tweets");
+  assert.equal(stored[0].status, "error");
+  assert.match(stored[0].error, /ganancias/);
+
+  await api("/api/tweets/create", { text: "+250 % on our call this morning, the terminal shows it all.", mode: "manual", topic: "promo" });
+  const out = await api(`/api/tweets/${lastId()}/publish`, {}, "stayliquid", X_ENV);
+  assert.equal(out.ok, false);
+  assert.equal(xPosts.length, 0);
 });

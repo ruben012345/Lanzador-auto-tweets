@@ -289,8 +289,9 @@ async function route(request, url, env, bot) {
     const rows = await env.DB.prepare(
       "SELECT * FROM tweets WHERE bot=? AND status IN ('pending','error') AND article_url IS NOT NULL ORDER BY scheduled_at IS NULL, scheduled_at, id"
     ).bind(bot).all();
-    const todo = (rows.results || []).filter(t => looksSpanish(t.text) !== (cfg.language === "es"));
-    // Uno que no se puede rehacer (un tweet viejo de operaciones, uno que rompe los frenos) se salta:
+    // Los de operaciones que están parados no se van a poder rehacer: ni se intentan ni cuentan en el tope del clic.
+    const todo = (rows.results || []).filter(t => !tradesBlock(t) && looksSpanish(t.text) !== (cfg.language === "es"));
+    // Uno que no se puede rehacer (por ejemplo, el texto nuevo rompe los frenos) se salta:
     // si parase aquí, ese mismo tweet taparía a los demás en cada intento.
     let done = 0;
     const skipped = [];
@@ -412,9 +413,9 @@ async function tweetAction(env, bot, id, action, body) {
   if (action === "edit") {
     const text = cleanText(body.text);
     checkLength(text);
-    if (isOldTradesTweet(tweet)) {
-      // Un tweet viejo de operaciones que una persona reescribe pasa a ser suyo, escrito a mano:
-      // así «edítalo» es de verdad una salida (los frenos se siguen mirando al publicar).
+    if (tradesBlock(tweet) && text !== cleanText(tweet.text)) {
+      // Un tweet de operaciones parado que una persona reescribe pasa a ser suyo, escrito a mano: así «edítalo» es
+      // de verdad una salida (los frenos se siguen mirando al publicar). Guardarlo sin cambiarlo no lo libera.
       await env.DB.prepare("UPDATE tweets SET text=?, has_link=?, article_url=NULL, article_title='Escrito a mano' WHERE id=?")
         .bind(text, hasLink(text) ? 1 : 0, id).run();
       return { ok: true };
@@ -634,11 +635,8 @@ async function publishTweet(env, tweet, { manual }) {
   // Frenos de StayLiquid (regla 4): también para los tweets que ya estaban en la cola antes de este cambio.
   if (bot === "stayliquid") {
     const problems = brakeProblems(tweet.text);
-    // Los tweets de operaciones de antes de la plantilla del terminal (una ganancia suelta) no salen.
-    // Solo los de la IA (con clave); los escritos o editados a mano no llevan article_url.
-    if (isOldTradesTweet(tweet)) {
-      problems.push("es un tweet de operaciones de antes de la plantilla del terminal (ganancias sueltas)");
-    }
+    const blocked = tradesBlock(tweet);
+    if (blocked) problems.push(blocked);
     if (problems.length) {
       const message = `No se publica: ${problems.join("; ")}. Edítalo o bórralo.`;
       await env.DB.prepare("UPDATE tweets SET status='error', error=? WHERE id=? AND status IN ('pending','error')").bind(message, tweet.id).run();
@@ -1062,9 +1060,15 @@ async function generateBatch(env, bot, count, mode, { fromCron = false, topic = 
   }
 }
 
-// Un tweet de operaciones que escribió la IA antes de la plantilla del terminal (una ganancia suelta).
-function isOldTradesTweet(tweet) {
-  return tweet.bot === "stayliquid" && tweet.topic === "trades" && Boolean(tweet.article_url) && !statsFromFacts(tweet.article_summary);
+// Por qué un tweet de operaciones que preparó el bot no puede salir ni rehacerse (null si puede). Los escritos o
+// editados a mano no llevan clave (article_url). Con el terminal apagado (TERMINAL_ON, plantillas.js) no sale
+// ninguno, lleve o no la línea «stats:» y aunque ya estuviera en la cola. Si se vuelve a encender, seguirán
+// parados los de antes de la plantilla (una ganancia suelta).
+function tradesBlock(tweet) {
+  if (tweet.bot !== "stayliquid" || tweet.topic !== "trades" || !tweet.article_url) return null;
+  if (!TERMINAL_ON) return "el tweet de operaciones está apagado (regla 4)";
+  if (!statsFromFacts(tweet.article_summary)) return "es un tweet de operaciones de antes de la plantilla del terminal (ganancias sueltas)";
+  return null;
 }
 
 async function rememberBrokenTweet(env, bot, mode, item, error) {
@@ -1076,6 +1080,8 @@ async function rememberBrokenTweet(env, bot, mode, item, error) {
 }
 
 async function rewriteTweet(env, bot, cfg, tweet) {
+  const blocked = tradesBlock(tweet);
+  if (blocked) throw new UserError(`No se rehace: ${blocked}. Edítalo o bórralo.`);
   const isNews = /^https?:\/\//.test(tweet.article_url);
   const item = {
     topic: tweet.topic,
@@ -1087,7 +1093,6 @@ async function rewriteTweet(env, bot, cfg, tweet) {
   if (bot === "stayliquid" && tweet.topic === "trades") {
     // El terminal es una plantilla fija: se rehace con sus cifras guardadas (por ejemplo, en el otro idioma).
     item.stats = statsFromFacts(tweet.article_summary);
-    if (!item.stats) throw new UserError("Este tweet de operaciones es de antes de las plantillas del terminal: bórralo o edítalo a mano.");
   }
   const ai = newAIBatch();
   const text = await writeTweet(env, bot, cfg, item, Boolean(tweet.has_link), ai);
