@@ -283,9 +283,17 @@ dialog textarea{width:100%;min-height:140px;font-size:16px}
             <h3>🔗 Tweets con enlace</h3>
             <p id="linkHelp">El enlace lleva a la noticia en tu web. En X un tweet con enlace cuesta bastante más.</p>
             <div class="field"><div class="row">1 de cada <input id="linkEvery" type="number" min="0" max="20"> tweets lleva enlace</div><small>0 = ningún tweet lleva enlace.</small></div>
-            <div class="field hidden" id="tradeField"><label>📊 Terminal en vivo</label><div class="row">resume las operaciones cerradas en las últimas <input id="terminalHours" type="number" min="1" max="168"> h</div>
+            <div class="field hidden" id="tradeField"><label for="tradeTweets">📊 Tweets de operaciones</label>
+              <div class="row"><select id="tradeTweets">
+                <option value="off">Apagado</option>
+                <option value="summary">Un resumen de las últimas horas</option>
+                <option value="each">Uno por operación cerrada, gane o pierda</option>
+                <option value="wins">Uno por operación ganadora</option>
+              </select></div>
+              <small>Nunca salen solos: esperan en la cola a que una persona los revise y los publique. Cada uno lleva el aviso de riesgo y el enlace al historial completo, con las pérdidas.</small>
+              <div class="row" style="margin-top:6px">mira las operaciones cerradas en las últimas <input id="terminalHours" type="number" min="1" max="168"> h</div> las operaciones cerradas en las últimas <input id="terminalHours" type="number" min="1" max="168"> h</div>
               <div class="row" style="margin-top:6px">el mejor y el peor % solo miran compras de al menos <input id="minTradeSol" type="number" min="0" max="1000" step="0.05"> SOL</div>
-              <small>Cuenta todas las operaciones, ganen o pierdan, del historial público de stayliquid.tech. Cifras brutas (sin comisiones de red), con la hora del cálculo, su fuente y siempre con el enlace a la web. El texto es una plantilla fija, sin IA, y solo hay uno en cola a la vez.</small></div>
+              <small>Salen del historial público de stayliquid.tech: cifras brutas (sin comisiones de red), con la hora y su fuente. El texto es una plantilla fija, sin IA; del resumen solo hay uno en cola a la vez.</small></div>
           </div>
           <div class="card">
             <h3>🌐 Idioma de los tweets</h3>
@@ -739,6 +747,7 @@ function fillPlan() {
   $("#linkEvery").value = STATE.config.linkEvery;
   if (STATE.config.terminalHours !== undefined) $("#terminalHours").value = STATE.config.terminalHours;
   if (STATE.config.minTradeSol !== undefined) $("#minTradeSol").value = STATE.config.minTradeSol;
+  if (STATE.config.tradeTweets !== undefined) $("#tradeTweets").value = STATE.config.tradeTweets;
   setSeg("#langSeg", STATE.config.language);
   setSeg("#modeSeg", STATE.config.newTweetsMode);
   renderPlan();
@@ -783,7 +792,7 @@ $("#btnSavePlan").addEventListener("click", e => act(e.target, async () => {
   const r = await api("/api/config", {
     topicPlan: PLAN,
     linkEvery: Number($("#linkEvery").value),
-    ...(STATE.bot === "stayliquid" ? { terminalHours: Number($("#terminalHours").value), minTradeSol: Number($("#minTradeSol").value) } : {}),
+    ...(STATE.bot === "stayliquid" ? { terminalHours: Number($("#terminalHours").value), minTradeSol: Number($("#minTradeSol").value), tradeTweets: $("#tradeTweets").value } : {}),
     language: segValue("#langSeg"),
     newTweetsMode: segValue("#modeSeg")
   });

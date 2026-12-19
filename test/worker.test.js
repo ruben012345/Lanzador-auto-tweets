@@ -360,3 +360,119 @@ test("an AI news text with a gain figure is not queued, and a hand-written one i
   assert.equal(out.ok, false);
   assert.equal(xPosts.length, 0);
 });
+
+// --- Rule 4 after office PR #67: trades tweets come back, behind a switch, always by hand ---
+
+const COPY_PAGE = "https://stayliquid.tech/copy-trading";
+
+test("StayLiquid starts in manual mode with the trades tweets off", async () => {
+  const out = await api("/api/config", {});
+  assert.equal(out.config.newTweetsMode, "manual");
+  assert.equal(out.config.tradeTweets, "off");
+  assert.equal(out.config.topicPlan.trades, 0);
+});
+
+test("the trades switch only takes off, summary, each or wins", async () => {
+  const bad = await api("/api/config", { tradeTweets: "always" });
+  assert.equal(bad.ok, false);
+  const good = await api("/api/config", { tradeTweets: "wins", topicPlan: { trades: 2, memecoins: 2, crypto: 0, promo: 1 } });
+  assert.equal(good.ok, true, good.error);
+  assert.equal(good.config.tradeTweets, "wins");
+  assert.equal(good.config.topicPlan.trades, 2);
+});
+
+test("«wins» makes one tweet for the trade in profit and none for the loss, in manual even if asked for automatic", async () => {
+  historyItems = CLOSES();
+  await api("/api/config", { tradeTweets: "wins", topicPlan: { trades: 2, memecoins: 2, crypto: 0, promo: 1 } });
+  const out = await api("/api/generate", { count: 4, mode: "auto", topic: "trades" });
+  assert.equal(out.ok, true, out.error);
+  const made = rows("SELECT text, mode, scheduled_at, status FROM tweets WHERE topic='trades'");
+  assert.equal(made.length, 1);
+  assert.equal(made[0].mode, "manual", "a trades tweet was queued to go out on its own");
+  assert.equal(made[0].scheduled_at, null);
+  assert.match(made[0].text, /\+80\.0%/);
+  assert.ok(made[0].text.includes(COPY_PAGE), "no link to the full history");
+  assert.equal(aiCalls, 0, "the AI wrote a trades tweet");
+});
+
+test("«each» makes a tweet for every closed trade, wins and losses", async () => {
+  historyItems = CLOSES();
+  await api("/api/config", { tradeTweets: "each", topicPlan: { trades: 4, memecoins: 2, crypto: 0, promo: 1 } });
+  await api("/api/generate", { count: 4, mode: "manual", topic: "trades" });
+  const texts = rows("SELECT text FROM tweets WHERE topic='trades'").map(r => r.text).join(" | ");
+  assert.match(texts, /\+80\.0%/);
+  assert.match(texts, /-30\.0%/);
+});
+
+test("a person publishes a trades tweet by hand and it reaches X", async () => {
+  historyItems = CLOSES();
+  await api("/api/config", { tradeTweets: "wins", topicPlan: { trades: 2, memecoins: 2, crypto: 0, promo: 1 } });
+  await api("/api/generate", { count: 1, mode: "manual", topic: "trades" });
+  const out = await api(`/api/tweets/${lastId()}/publish`, {}, "stayliquid", X_ENV);
+  assert.equal(out.ok, true, out.error);
+  assert.equal(xPosts.length, 1);
+});
+
+test("a trades tweet cannot be switched to automatic", async () => {
+  historyItems = CLOSES();
+  await api("/api/config", { tradeTweets: "wins", topicPlan: { trades: 2, memecoins: 2, crypto: 0, promo: 1 } });
+  await api("/api/generate", { count: 1, mode: "manual", topic: "trades" });
+  const id = lastId();
+  const out = await api(`/api/tweets/${id}/mode`, { mode: "auto" });
+  assert.equal(out.ok, false);
+  assert.match(out.error, /a mano/);
+  assert.equal(row(id).mode, "manual");
+});
+
+test("the clock never publishes a trades tweet, even with the switch on", async () => {
+  historyItems = CLOSES();
+  await api("/api/config", { tradeTweets: "wins", windowStart: 0, windowEnd: 24, minMinutesBetween: 0, topicPlan: { trades: 2, memecoins: 2, crypto: 0, promo: 1 } });
+  await api("/api/generate", { count: 1, mode: "manual", topic: "trades" });
+  const id = lastId();
+  DB.sql.prepare("UPDATE tweets SET mode='auto', scheduled_at=? WHERE id=?").run(new Date(Date.now() - 60000).toISOString(), id);
+  await api("/api/autopilot", { on: true });
+  DB.sql.prepare("INSERT OR REPLACE INTO tw_config(key, value) VALUES('stayliquid:nextGenerationCheck', ?)").run(String(Date.now() + 3600000));
+  const clock = new Ticker();
+  clock.env = { DB, AI, ...X_ENV };
+  clock.ctx = { storage: { setAlarm: async () => {}, put: async () => {} } };
+  await clock.alarm();
+  assert.equal(xPosts.length, 0, "a trades tweet went out without a person");
+  assert.equal(row(id).status, "error");
+  assert.match(row(id).error, /a mano/);
+});
+
+test("a queued trades tweet that lost its risk notice is not published", async () => {
+  historyItems = CLOSES();
+  await api("/api/config", { tradeTweets: "wins", topicPlan: { trades: 2, memecoins: 2, crypto: 0, promo: 1 } });
+  await api("/api/generate", { count: 1, mode: "manual", topic: "trades" });
+  const id = lastId();
+  DB.sql.prepare("UPDATE tweets SET text=replace(text, 'Not investment advice.', '') WHERE id=?").run(id);
+  const out = await api(`/api/tweets/${id}/publish`, {}, "stayliquid", X_ENV);
+  assert.equal(out.ok, false);
+  assert.equal(xPosts.length, 0);
+  assert.match(row(id).error, /aviso de riesgo/);
+});
+
+test("«summary» brings back the 24 h terminal with the notice and the full history link", async () => {
+  historyItems = CLOSES();
+  await api("/api/config", { tradeTweets: "summary", topicPlan: { trades: 1, memecoins: 2, crypto: 0, promo: 1 } });
+  const out = await api("/api/generate", { count: 1, mode: "manual", topic: "trades" });
+  assert.equal(out.ok, true, out.error);
+  const t = rows("SELECT text, mode FROM tweets WHERE topic='trades'")[0];
+  assert.match(t.text, /2 trades closed/);
+  assert.ok(t.text.includes(COPY_PAGE));
+  assert.equal(t.mode, "manual");
+  const pub = await api(`/api/tweets/${lastId()}/publish`, {}, "stayliquid", X_ENV);
+  assert.equal(pub.ok, true, pub.error);
+});
+
+test("switching the trades tweets off again stops the ones already queued", async () => {
+  historyItems = CLOSES();
+  await api("/api/config", { tradeTweets: "wins", topicPlan: { trades: 2, memecoins: 2, crypto: 0, promo: 1 } });
+  await api("/api/generate", { count: 1, mode: "manual", topic: "trades" });
+  await api("/api/config", { tradeTweets: "off" });
+  const out = await api(`/api/tweets/${lastId()}/publish`, {}, "stayliquid", X_ENV);
+  assert.equal(out.ok, false);
+  assert.equal(xPosts.length, 0);
+  assert.match(out.error, /operaciones está apagado/);
+});

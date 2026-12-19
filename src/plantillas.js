@@ -1,7 +1,9 @@
 // Plantillas del bot de StayLiquid en X. Las aprueba una persona (Jorge, marketing) antes de que salgan.
-// Reglas que siguen (regla 4 de la oficina de StayLiquid):
-//   · nada de «copy the bot» ni de ganancias sueltas: el terminal en vivo, con ganancias y pérdidas;
-//   · cada cifra con su fuente (el historial público del bot) y diciendo si es bruta o neta;
+// Reglas que siguen (regla 4 de la oficina de StayLiquid, tras el PR #67):
+//   · nada de «copy the bot»; una operación suelta, también solo las ganadoras, si es real y comprobable y
+//     enlaza el historial público completo, con ganancias y pérdidas;
+//   · cada cifra con su fuente (el historial público) y diciendo si es bruta o neta; sin proyectar;
+//   · el aviso de riesgo de la plantilla aprobada (RISK_NOTICE);
 //   · nada de promesas de rentabilidad, de «sin riesgo» ni de consejo de inversión;
 //   · de la custodia, solo lo cierto: en la copia manual, cada orden la firma el usuario en su wallet.
 //
@@ -50,34 +52,93 @@ const sol = (value, es) => signed(value, 3, es);
 const hhmm = ms => new Date(ms).toISOString().slice(11, 16);
 const hasRange = stats => stats.bestPct !== null && stats.bestPct !== undefined;
 
-// El tweet del terminal en vivo (sin el enlace: el bot lo añade en otra línea y es la fuente).
+// Regla 4 de la oficina (tras el PR #67): un tweet de operaciones lleva el aviso de riesgo de su plantilla aprobada
+// y enlaza el historial público completo, con ganancias y pérdidas. Los dos textos los aprueba Jorge; si cambian
+// aquí, cambian también en la comprobación de frenos.js (tradeTweetProblems), que los busca tal cual.
+// El enlace que sigue a HISTORY_LINE es la fuente de la cifra: el historial público completo, con ganancias y pérdidas.
+export const RISK_NOTICE = {
+  en: "High risk: you can lose it all. Not investment advice.",
+  es: "Alto riesgo: puedes perderlo todo. No es consejo de inversión."
+};
+export const HISTORY_LINE = {
+  en: "Source, full public trade history:",
+  es: "Fuente, historial público completo:"
+};
+// Qué son las operaciones: la web dice desde el 7-dic que el historial es el de una wallet real que StayLiquid
+// sigue, no un bot de StayLiquid (commit 89cad06 de la web). El tweet dice lo mismo.
+const WHOSE = { en: "Wallet StayLiquid follows", es: "Wallet que sigue StayLiquid" };
+
+// Los modos del tweet de operaciones (Ajustes): apagado, el resumen de 24 h, cada operación cerrada o solo las
+// ganadoras. Por defecto, apagado. Ninguno sale solo: los tweets de operaciones siempre esperan a una persona.
+export const TRADE_TWEET_MODES = ["off", "summary", "each", "wins"];
+
+const tail = es => `${RISK_NOTICE[es ? "es" : "en"]}\n${HISTORY_LINE[es ? "es" : "en"]}`;
+// Cabe con el enlace que el bot añade en otra línea (X cuenta cualquier enlace como 23).
+const fitsWithLink = text => [...text].length + 1 + 23 <= 280;
+
+// El tweet del terminal en vivo (sin el enlace: el bot lo añade en otra línea, y es el historial completo).
 export function terminalTweet(stats, { language = "en" } = {}) {
   const es = language === "es";
   const h = stats.windowHours || 24;
   const at = hhmm(stats.until ?? Date.now());
   if (es) {
-    const head = `StayLiquid en vivo, ${h} h hasta ${at} UTC:`;
-    const tail = "Fuente: historial público del bot. No es consejo de inversión.";
+    const head = `${WHOSE.es}, ${h} h hasta ${at} UTC:`;
     if (stats.n === 1) {
       const how = stats.lastSol > 0 ? "con ganancia" : stats.lastSol < 0 ? "con pérdida" : "a cero";
-      return `${head} 1 operación cerrada ${how}: ${pct(stats.lastPct, true)} (${sol(stats.lastSol, true)} SOL, bruto sin comisiones de red). ${tail}`;
+      return `${head} 1 operación cerrada ${how}: ${pct(stats.lastPct, true)} (${sol(stats.lastSol, true)} SOL, bruto sin comisiones de red).\n${tail(es)}`;
     }
     const counts = [`${stats.wins} ${stats.wins === 1 ? "gana" : "ganan"}`, `${stats.losses} ${stats.losses === 1 ? "pierde" : "pierden"}`];
     if (stats.flat) counts.push(`${stats.flat} a cero`);
     const range = hasRange(stats) ? ` Mejor ${pct(stats.bestPct, true)}, peor ${pct(stats.worstPct, true)}.` : "";
-    return `${head} ${stats.n} operaciones cerradas (${counts.join(", ")}). ` +
-      `Total ${sol(stats.sumSol, true)} SOL, bruto sin comisiones de red.${range} ${tail}`;
+    const build = r => `${head} ${stats.n} operaciones cerradas (${counts.join(", ")}). ` +
+      `Total ${sol(stats.sumSol, true)} SOL, bruto.${r}\n${tail(es)}`;
+    // Mejor y peor son lo único que sobra: con cifras extremas se quitan antes que el aviso o la fuente.
+    return fitsWithLink(build(range)) ? build(range) : build("");
   }
-  const head = `StayLiquid live terminal, ${h}h to ${at} UTC:`;
-  const tail = "Source: the bot's public trade history. Not investment advice.";
+  const head = `${WHOSE.en}, ${h}h to ${at} UTC:`;
   if (stats.n === 1) {
     const how = stats.lastSol > 0 ? "in profit" : stats.lastSol < 0 ? "at a loss" : "flat";
-    return `${head} 1 trade closed ${how}: ${pct(stats.lastPct)} (${sol(stats.lastSol)} SOL, gross: before network fees). ${tail}`;
+    return `${head} 1 trade closed ${how}: ${pct(stats.lastPct)} (${sol(stats.lastSol)} SOL, gross: before network fees).\n${tail(es)}`;
   }
   const flat = stats.flat ? `, ${stats.flat} flat` : "";
   const range = hasRange(stats) ? ` Best ${pct(stats.bestPct)}, worst ${pct(stats.worstPct)}.` : "";
-  return `${head} ${stats.n} trades closed, ${stats.wins} in profit, ${stats.losses} at a loss${flat}. ` +
-    `Total ${sol(stats.sumSol)} SOL, gross (before network fees).${range} ${tail}`;
+  const build = r => `${head} ${stats.n} trades closed, ${stats.wins} in profit, ${stats.losses} at a loss${flat}. ` +
+    `Total ${sol(stats.sumSol)} SOL, gross (before network fees).${r}\n${tail(es)}`;
+  return fitsWithLink(build(range)) ? build(range) : build("");
+}
+
+// Las operaciones que tienen su propio tweet: las cerradas en la ventana, de al menos minSol (con una compra
+// diminuta el % no dice nada), y con winsOnly solo las que ganan. La más antigua primero.
+export function pickTradeCloses(closes, { now = Date.now(), windowHours = 24, minSol = 0, winsOnly = false } = {}) {
+  const since = now - windowHours * HOUR;
+  return (closes || [])
+    .filter(c => c.closeAt >= since && c.closeAt <= now && Number.isFinite(c.profit) && Number.isFinite(c.pct))
+    .filter(c => c.cost >= minSol && (!winsOnly || c.profit > 0))
+    .sort((a, b) => a.closeAt - b.closeAt);
+}
+
+// Una operación real, con la hora de cierre y el principio de su transacción para buscarla en el historial
+// y en la cadena (sin el enlace: el bot lo añade en otra línea).
+export function tradeTweet(close, { language = "en" } = {}) {
+  const es = language === "es";
+  const tx = `${String(close.sig || "").slice(0, 6)}…`;
+  if (es) {
+    return `${WHOSE.es}: operación cerrada a las ${hhmm(close.closeAt)} UTC (tx ${tx}): ` +
+      `${pct(close.pct, true)} (${sol(close.profit, true)} SOL, bruto sin comisiones de red).\n${tail(es)}`;
+  }
+  return `${WHOSE.en}: trade closed ${hhmm(close.closeAt)} UTC (tx ${tx}): ` +
+    `${pct(close.pct)} (${sol(close.profit)} SOL, gross: before network fees).\n${tail(es)}`;
+}
+
+// Lo que el panel enseña junto al tweet de una operación, y la línea «stats:» para rehacerlo.
+export function tradeFacts(close) {
+  const { mint, sig, cost, proceeds, profit, pct: p, openAt, closeAt } = close;
+  return [
+    `Closed trade ${hhmm(closeAt)} UTC, tx ${sig}: ${pct(p)} (${sol(profit)} SOL on ${cost} SOL bought)`,
+    "Gross: swap amounts before Solana network fees",
+    "Source: the public history of the wallet StayLiquid follows (stayliquid.tech/api/copy/history)",
+    `stats: ${JSON.stringify({ kind: "trade", mint, sig, cost, proceeds, profit, pct: p, openAt, closeAt })}`
+  ];
 }
 
 // Lo que el panel enseña junto al tweet, y lo que hace falta para rehacerlo (la línea «stats:»).
@@ -88,7 +149,7 @@ export function terminalFacts(stats) {
     hasRange(stats)
       ? `Best ${pct(stats.bestPct)}, worst ${pct(stats.worstPct)}; ${stats.leftOutOfRange || 0} trade(s) below ${stats.minSol} SOL left out of best and worst only`
       : `No best or worst: every trade was below ${stats.minSol} SOL`,
-    "Source: the bot's public trade history (stayliquid.tech/api/copy/history)",
+    "Source: the public history of the wallet StayLiquid follows (stayliquid.tech/api/copy/history)",
     `stats: ${JSON.stringify(stats)}`
   ];
 }
@@ -106,11 +167,6 @@ export const PROMO_ANGLES = [
   "Explain how the manual copy works: each order is signed by the user in their own wallet.",
   "Invite Solana memecoin traders to watch the live terminal and judge the bot by its record: every trade, fully public."
 ];
-
-// El tweet del terminal está apagado (Víctor y la G1, 12-dic): no se publica ninguna pérdida. Vuelve, solo con
-// ganancias, cuando un PR en la oficina cambie la regla 4 de AGENTS.md con el OK de otro socio; entonces cambian
-// la plantilla y los frenos, con sus pruebas.
-export const TERMINAL_ON = false;
 
 export function promoFacts({ angle, recent = [] }) {
   return [

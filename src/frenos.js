@@ -1,6 +1,7 @@
 // Frenos de los tweets de StayLiquid (regla 4 de la oficina de StayLiquid).
 // Un tweet que los rompe no se pone en cola ni se publica: va a errores con el motivo.
 // Las plantillas y el prompt ya los evitan; esto es la red de seguridad, también para tweets viejos de la cola.
+import { RISK_NOTICE, HISTORY_LINE } from "./plantillas.js";
 
 // X convierte en enlace cualquier dominio aunque no lleve https:// (pump.fun, x.com...), y eso lo cobra como enlace.
 export const BARE_DOMAIN = /(^|[^\w@/.-])((?:[a-z0-9-]+\.)+(?:com|net|org|io|fun|tech|xyz|app|ai|co|dev|gg|so|me|finance|money|exchange|trade|news|info|tv|ly|to|sh|us|uk|es|cc|pro|bot|lol|meme|sol|wtf))(?![\w-])/gi;
@@ -80,16 +81,35 @@ const RULES = [
     ]
   },
   {
-    why: "promociona el Auto Copy (regla 3: no se promociona)",
+    // La regla 3 ya deja promocionarlo (G1); si se hace en X lo decide marketing (Jorge) y llega en otro PR.
+    why: "nombra el Auto Copy: su promoción en X la decide marketing antes",
     patterns: [/\bauto[\s-]?cop(?:y|ia)\b/i]
   },
   {
-    why: "dice que StayLiquid nunca tiene tus fondos («never holds your funds», «non-custodial»), y hay una parte que los custodia",
+    why: "dice que StayLiquid nunca tiene tus fondos o tus claves («never holds your funds», «sin custodia»), y el Autopilot los custodia (regla 3)",
     patterns: [
       /\b(?:never|don'?t|do\s+not|doesn'?t|does\s+not|won'?t|will\s+not)\s+(?:holds?|have|has|touch(?:es)?|custod(?:y|ies)|keeps?)\s+(?:your|users?'?|user's|the|any)\s+(?:funds|money|crypto|coins|sol)\b/i,
+      /\b(?:never|don'?t|do\s+not|doesn'?t|does\s+not|won'?t|will\s+not)\s+(?:holds?|have|has|store|stores|keeps?|see|sees|touch(?:es)?|custod(?:y|ies))\s+(?:your|users?'?|user's|the|any)\s+(?:private\s+|secret\s+)?(?:keys?|seed(?:\s+phrase)?s?)\b/i,
       /\bnon[\s-]?custodial\b/i,
-      /\bno\s+custodia\b/i,
-      /\bnunca\s+(?:custodia|tiene|toca|guarda)\s+(?:tus|sus|los)\s+fondos\b/i
+      /\bself[\s-]?custod(?:y|ial)\b/i,
+      /\b(?:no|sin)\s+custodia\b/i,
+      /\bnunca\s+(?:custodia|tiene|toca|guarda)\s+(?:tus|sus|los)\s+fondos\b/i,
+      /\b(?:no|nunca)\s+(?:guardamos|tenemos|vemos|custodiamos|guarda|tiene|ve)\s+(?:tus|sus|las)\s+claves\b/i
+    ]
+  },
+  {
+    // Regla 4: ni «al mes», ni «al año», ni «tú también».
+    why: "proyecta resultados («al mes», «al año», «tú también»; regla 4)",
+    patterns: [
+      gain(`${FIG}\\s*(?:\\/|per|a|an|every|each)\\s*(?:month|mo|year|yr|annum)\\b`),
+      gain(`${FIG}\\s*(?:per|every|each)\\s*(?:week|day)\\b`),
+      gain(`${FIG}\\s*(?:al|por|cada)\\s+(?:mes|año|semana|día)\\b`),
+      /\b(?:monthly|annual(?:i[sz]ed)?|yearly|weekly|daily)\s+(?:returns?|gains?|profits?|income|yield)\b/i,
+      /\b(?:rentabilidad|ganancias?|beneficios?)\s+(?:mensual|anual|semanal|diari)[oaes]*\b/i,
+      /\byou\s+(?:too|could|can|can\s+also|could\s+also|will)\s+(?:\w+\s+){0,2}?(?:make|earn|win|gain|catch|get|bank|do)\b/i,
+      /\b(?:imagine|picture)\s+(?:doing|making|earning|catching|getting)\s+(?:this|that|it)\b/i,
+      /\btú\s+también\b/i,
+      /\b(?:podrías|puedes)\s+(?:ganar|sacar|hacer)\s+(?:esto|así|lo\s+mismo)\b/i
     ]
   },
   {
@@ -121,10 +141,27 @@ export class BrakeError extends Error {
   }
 }
 
+// Lo que la regla 4 pide además a un tweet de operaciones que prepara el bot (vacío si lo cumple): el enlace al
+// historial público completo, la cifra diciendo si es bruta o neta y el aviso de riesgo de la plantilla aprobada.
+// Los frenos de brakeProblems se miran aparte.
+export function tradeTweetProblems(text, { historyUrl } = {}) {
+  const t = String(text || "");
+  const problems = [];
+  const links = t.match(/https?:\/\/\S+/gi) || [];
+  if (!historyUrl || !links.includes(historyUrl) || !Object.values(HISTORY_LINE).some(line => t.includes(line))) {
+    problems.push("no enlaza el historial completo, con ganancias y pérdidas (regla 4)");
+  }
+  if (!/\b(?:gross|net|bruto|bruta|neto|neta)\b/i.test(t)) problems.push("no dice si la cifra es bruta o neta (regla 4)");
+  if (!Object.values(RISK_NOTICE).some(notice => t.includes(notice))) problems.push("no lleva el aviso de riesgo de su plantilla (regla 4)");
+  return problems;
+}
+
 // Devuelve la lista de frenos que rompe el texto (vacía si ninguno).
 export function brakeProblems(text) {
   const t = String(text || "");
-  const problems = RULES.filter(r => r.patterns.some(re => re.test(t))).map(r => r.why);
+  // Los frenos leen lo que se dice, no las direcciones: el historial vive en /copy-trading y su enlace no invita a nada.
+  const said = withoutUrls(t);
+  const problems = RULES.filter(r => r.patterns.some(re => re.test(said))).map(r => r.why);
   const bare = withoutUrls(t).match(new RegExp(BARE_DOMAIN.source, "gi"));
   if (bare) problems.push(`dominio suelto: ${bare.map(d => d.trim()).join(", ")}`);
   return problems;
