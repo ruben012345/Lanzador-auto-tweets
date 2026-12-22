@@ -947,8 +947,8 @@ async function fetchTerminalSummary(env, bot, cfg) {
 }
 
 // Un tweet por operación cerrada (todas, o solo las ganadoras con «wins»), cada una con su hora para
-// buscarla en el registro, una sola vez por operación. Plantilla fija (plantillas.js), sin IA. Regla 4: se pueden publicar
-// solo las ganadoras si cada pieza enlaza el historial, con las pérdidas.
+// buscarla en el registro, una sola vez por operación. Plantilla fija (plantillas.js), sin IA. La regla 4 deja publicar
+// las operaciones del bot de StayLiquid; estas son de una wallet que se sigue, así que falta el sí de los tres socios.
 async function fetchTradeItems(env, bot, cfg, { winsOnly }) {
   const history = await fetchStayLiquidHistory(cfg);
   const closes = pickTradeCloses(computeCloses(history.items || []), {
@@ -982,8 +982,9 @@ async function fetchStayLiquidHistory(cfg) {
 
 // Junta compras y ventas por token: una posición se cierra cuando se vende el 100 %.
 // La web detalla unas 300 operaciones: si parte de lo vendido se compró antes, el coste sale corto y la ganancia,
-// inflada (el 22-dic, un +374 % que no era). Esos cierres salen sin ganancia ni % (null) y nadie los publica; el
-// resumen dice cuántos son. El 1 % de margen cubre las cantidades redondeadas de la web y los restos de un token.
+// inflada (el 22-dic, un +374 % que no era). Al revés, si vendió todo y la lista suma menos de lo comprado, falta una
+// venta y la pérdida es falsa (un -49,9 % que era +17,3 %). Esos cierres salen sin ganancia ni % (null) y nadie los
+// publica; el resumen dice cuántos son. El 1 % de margen cubre las cantidades redondeadas de la web y los restos de un token.
 const KNOWN_COST_MARGIN = 1.01;
 export function computeCloses(items) {
   const open = new Map();
@@ -1001,7 +1002,7 @@ export function computeCloses(items) {
       pos.proceeds += t.sol;
       pos.sold += Number(t.tokens) || 0;
       if (Number(t.sellFrac) >= 1) {
-        const known = pos.cost > 0 && pos.sold > 0 && pos.sold <= pos.bought * KNOWN_COST_MARGIN;
+        const known = pos.cost > 0 && pos.sold > 0 && pos.sold <= pos.bought * KNOWN_COST_MARGIN && pos.bought <= pos.sold * KNOWN_COST_MARGIN;
         const profit = known ? pos.proceeds - pos.cost : null;
         closes.push({
           mint: t.mint, sig: t.sig, venue: t.venue, cost: pos.cost, proceeds: pos.proceeds,

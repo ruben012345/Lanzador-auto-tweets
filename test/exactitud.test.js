@@ -60,6 +60,25 @@ test("rounded amounts and a few leftover tokens do not hide a close that is know
   assert.ok(Math.abs(c.profit - (1.174 - 1.377)) < 1e-9);
 });
 
+// The two closes of the live history where the list lacks a sale: they read -49.9 % and -41.3 %, and the web said +17.3 % and +9.9 %.
+for (const [share, bought, sold] of [["43 %", 1000000, 427430], ["53 %", 1000000, 533840], ["98 %", 1000000, 980000]]) {
+  test(`a close that sold ${share} of what the list says was bought has a sale missing, so its profit is unknown`, () => {
+    const [c] = computeCloses([op("GAP", "buy", 1, bought, 3), op("GAP", "sell", 0.5, sold, 2)]);
+    assert.equal(c.profit, null);
+    assert.equal(c.pct, null);
+    assert.deepEqual(pickTradeCloses([c], { now: NOW, windowHours: 24, minSol: 0.2 }), [], "it would get its own tweet");
+    const s = summarizeCloses([c], { now: NOW, windowHours: 24, minSol: 0.2 });
+    assert.ok(!s || s.n === 0, "it would count as a loss in the summary");
+  });
+}
+
+test("a few tokens left in the wallet do not hide a close that is known (the widest real gap is 0.05 %)", () => {
+  for (const sold of [999540, 995000]) {
+    const [c] = computeCloses([op("DUST", "buy", 1, 1000000, 3), op("DUST", "sell", 1.2, sold, 2)]);
+    assert.ok(Math.abs(c.profit - 0.2) < 1e-9, String(sold));
+  }
+});
+
 test("a close without token amounts cannot be checked, so its profit is unknown", () => {
   const [c] = computeCloses([op("NOQTY", "buy", 1, null, 3), op("NOQTY", "sell", 2, null, 2)]);
   assert.equal(c.profit, null);
@@ -87,9 +106,9 @@ test("the summary leaves an unknown close out of the figures and says so, in the
   assert.equal(s.n, 1);
   assert.equal(s.unknown, 1);
   assert.ok(Math.abs(s.sumSol - 0.2) < 1e-9);
-  assert.match(terminalTweet(s, { language: "en" }), /1 more, cost unknown/);
-  assert.match(terminalTweet(s, { language: "es" }), /1 más sin coste conocido/);
-  assert.match(terminalFacts(s).join("\n"), /1 closed trade\(s\) left out/);
+  assert.match(terminalTweet(s, { language: "en" }), /1 more, result unknown/);
+  assert.match(terminalTweet(s, { language: "es" }), /1 más sin cifra conocida/);
+  assert.match(terminalFacts(s).join("\n"), /1 closed trade\(s\) left out: the page does not list all their buys and sales/);
   assert.doesNotMatch(terminalFacts(s).join("\n"), /every closed trade counted/);
 });
 
@@ -105,7 +124,7 @@ test("the longest real summary fits with the unknown ones, and never drops them"
   for (const language of ["en", "es"]) {
     const text = full(terminalTweet(big, { language }));
     assert.ok(xLength(text) <= 280, `${language}: ${xLength(text)} characters`);
-    assert.match(text, language === "es" ? /99 más sin coste conocido/ : /99 more, cost unknown/);
+    assert.match(text, language === "es" ? /99 más sin cifra conocida/ : /99 more, result unknown/);
     assert.deepEqual(tradeTweetProblems(text, { historyUrl: HISTORY }), []);
     assert.deepEqual(brakeProblems(text), []);
   }
@@ -116,7 +135,7 @@ test("a single trade fits too, with other closes of unknown cost next to it", ()
   for (const language of ["en", "es"]) {
     const text = full(terminalTweet(one, { language }));
     assert.ok(xLength(text) <= 280, `${language}: ${xLength(text)} characters`);
-    assert.match(text, language === "es" ? /99 más sin coste conocido/ : /99 more, cost unknown/);
+    assert.match(text, language === "es" ? /99 más sin cifra conocida/ : /99 more, result unknown/);
     assert.match(text, language === "es" ? /bruto/ : /gross/);
   }
 });

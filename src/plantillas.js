@@ -1,5 +1,6 @@
 // Plantillas del bot de StayLiquid en X. Las aprueba una persona (Jorge, marketing) antes de que salgan.
-// Reglas que siguen (regla 4 de la oficina de StayLiquid, tras el PR #67):
+// Siguen las condiciones que la regla 4 de la oficina de StayLiquid (tras el PR #67) pone a las operaciones de su bot. Estas
+// son de una wallet que se sigue: si se pueden publicar lo deciden los tres socios. Hasta entonces, apagado (tradeTweets: off).
 //   · nada de «copy the bot»; una operación suelta, también solo las ganadoras, si es real y comprobable y
 //     enlaza el historial público, con ganancias y pérdidas;
 //   · cada cifra con su fuente (el historial público) y diciendo si es bruta o neta; sin proyectar;
@@ -13,7 +14,7 @@
 const HOUR = 3600000;
 
 // Resumen de las operaciones cerradas en la ventana, ganen o pierdan. Del recuento y del total solo quedan fuera las
-// que no tienen un coste conocido (computeCloses las da sin ganancia): cuántas son lo dicen el tweet y los hechos.
+// que no tienen un resultado conocido (computeCloses las da sin ganancia): cuántas son lo dicen el tweet y los hechos.
 // Solo el mejor y el peor % dejan fuera las compras de menos de minSol (en las dos direcciones): con una compra
 // diminuta el % no dice nada. Cuántas se dejaron fuera queda en los hechos del panel.
 export function summarizeCloses(closes, { now = Date.now(), windowHours = 24, minSol = 0 } = {}) {
@@ -87,8 +88,8 @@ export function terminalTweet(stats, { language = "en" } = {}) {
   const es = language === "es";
   const h = stats.windowHours || 24;
   const at = hhmm(stats.until ?? Date.now());
-  // Las cerradas sin coste conocido no están en las cifras: se dicen siempre, nunca se quitan para que quepa.
-  const more = stats.unknown ? (es ? `; ${stats.unknown} más sin coste conocido` : ` (${stats.unknown} more, cost unknown)`) : "";
+  // Las cerradas sin resultado conocido no están en las cifras: se dicen siempre, nunca se quitan para que quepa.
+  const more = stats.unknown ? (es ? `; ${stats.unknown} más sin cifra conocida` : ` (${stats.unknown} more, result unknown)`) : "";
   if (es) {
     const head = `${WHOSE.es}, ${h} h hasta ${at} UTC:`;
     if (stats.n === 1) {
@@ -157,7 +158,7 @@ export function terminalFacts(stats) {
   return [
     `Live terminal, ${stats.windowHours}h to ${hhmm(stats.until ?? Date.now())} UTC: ${stats.n} closed trades (${stats.wins} in profit, ${stats.losses} at a loss, ${stats.flat || 0} flat)`,
     `Total ${sol(stats.sumSol)} SOL, gross: swap amounts before Solana network fees, ` + (stats.unknown
-      ? `${stats.unknown} closed trade(s) left out: part of what was sold was bought before the trades the page lists, so the cost is unknown`
+      ? `${stats.unknown} closed trade(s) left out: the page does not list all their buys and sales, so the result is unknown`
       : "every closed trade counted"),
     hasRange(stats)
       ? `Best ${pct(stats.bestPct)}, worst ${pct(stats.worstPct)}; ${stats.leftOutOfRange || 0} trade(s) below ${stats.minSol} SOL left out of best and worst only`
