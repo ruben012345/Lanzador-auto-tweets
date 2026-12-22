@@ -136,10 +136,10 @@ test("a short text that breaks the brakes, then an empty answer, is kept in Erro
 const CLOSES = () => {
   const now = Date.now();
   return [
-    { mint: "M1", side: "buy", sol: 1, at: now - 3 * 3600000, sig: "b1" },
-    { mint: "M1", side: "sell", sol: 0.7, sellFrac: 1, at: now - 2 * 3600000, sig: "s1" },
-    { mint: "M2", side: "buy", sol: 0.5, at: now - 2 * 3600000, sig: "b2" },
-    { mint: "M2", side: "sell", sol: 0.9, sellFrac: 1, at: now - 3600000, sig: "s2" }
+    { mint: "M1", side: "buy", sol: 1, tokens: 1000, at: now - 3 * 3600000, sig: "b1" },
+    { mint: "M1", side: "sell", sol: 0.7, tokens: 1000, sellFrac: 1, at: now - 2 * 3600000, sig: "s1" },
+    { mint: "M2", side: "buy", sol: 0.5, tokens: 1000, at: now - 2 * 3600000, sig: "b2" },
+    { mint: "M2", side: "sell", sol: 0.9, tokens: 1000, sellFrac: 1, at: now - 3600000, sig: "s2" }
   ];
 };
 const OK_TEXT = "Watch every buy and sell of the bot on the live terminal: every trade, fully public.";

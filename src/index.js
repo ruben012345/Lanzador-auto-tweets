@@ -1,6 +1,6 @@
 // Lanzador de tweets — dos bots en el mismo panel:
 //   · Noticiero VOID: lee el RSS de noticierovoid.com y tuitea noticias por temas.
-//   · StayLiquid: tuitea las buenas operaciones del bot de stayliquid.tech, noticias de memecoins
+//   · StayLiquid: tuitea las operaciones cerradas de la wallet que sigue stayliquid.tech, noticias de memecoins
 //     y cripto de noticierovoid.com, y promoción de la app.
 // Cada bot tiene su cuenta de X, su app de X (sus créditos), su plan, su presupuesto y su interruptor.
 // Cada tweet es AUTOMÁTICO (sale solo a su hora) o MANUAL (espera a que pulses Publicar).
@@ -118,7 +118,7 @@ const BOTS = {
       topicPlan: { trades: 0, memecoins: 2, crypto: 0, promo: 1 },   // G1, 12-dic: sin operaciones y sin cripto general
       appUrl: "https://stayliquid.tech",
       historyUrl: "https://stayliquid.tech/api/copy/history",
-      historyPageUrl: "https://stayliquid.tech/copy-trading",   // el historial público completo que enlaza cada tweet de operaciones
+      historyPageUrl: "https://stayliquid.tech/copy-trading",   // el registro de operaciones que enlaza cada tweet de operaciones
       terminalHours: 24,         // el tweet del terminal resume todas las operaciones cerradas en estas horas
       minTradeSol: 0.2           // el mejor y el peor % solo miran compras de al menos esto (con menos, el % no dice nada)
     }
@@ -917,7 +917,7 @@ async function freeOfOtherBot(env, bot, articles) {
   return articles.filter(a => !usedLinks.has(a.url) && !usedEver.has(a.url) && !clashes(coinsIn(a.title), usedCoins));
 }
 
-// El terminal en vivo: resumen de las operaciones cerradas del bot, ganen o pierdan (historial público de
+// El terminal en vivo: resumen de las operaciones cerradas de la wallet que sigue la web, ganen o pierdan (historial de
 // stayliquid.tech). Uno nuevo cada vez que se cierra una operación; el texto es una plantilla fija (plantillas.js),
 // sin IA, para que cada cifra salga tal cual, con su fuente y diciendo que es bruta.
 async function fetchTerminalSummary(env, bot, cfg) {
@@ -937,7 +937,7 @@ async function fetchTerminalSummary(env, bot, cfg) {
   return [{
     topic: "trades",
     key,
-    url: cfg.historyPageUrl,         // el enlace es la fuente: el historial público completo, con ganancias y pérdidas
+    url: cfg.historyPageUrl,         // el enlace es la fuente: el registro de operaciones, con ganancias y pérdidas
     alwaysLink: true,
     title: `StayLiquid live terminal: ${stats.n} closed trades in ${stats.windowHours}h`,
     description: "",
@@ -946,9 +946,9 @@ async function fetchTerminalSummary(env, bot, cfg) {
   }];
 }
 
-// Un tweet por operación cerrada (todas, o solo las ganadoras con «wins»), cada una con su transacción para
-// comprobarla, una sola vez por operación. Plantilla fija (plantillas.js), sin IA. Regla 4: se pueden publicar
-// solo las ganadoras si cada pieza enlaza el historial completo, con las pérdidas.
+// Un tweet por operación cerrada (todas, o solo las ganadoras con «wins»), cada una con su hora para
+// buscarla en el registro, una sola vez por operación. Plantilla fija (plantillas.js), sin IA. Regla 4: se pueden publicar
+// solo las ganadoras si cada pieza enlaza el historial, con las pérdidas.
 async function fetchTradeItems(env, bot, cfg, { winsOnly }) {
   const history = await fetchStayLiquidHistory(cfg);
   const closes = pickTradeCloses(computeCloses(history.items || []), {
@@ -981,26 +981,32 @@ async function fetchStayLiquidHistory(cfg) {
 }
 
 // Junta compras y ventas por token: una posición se cierra cuando se vende el 100 %.
+// La web detalla unas 300 operaciones: si parte de lo vendido se compró antes, el coste sale corto y la ganancia,
+// inflada (el 22-dic, un +374 % que no era). Esos cierres salen sin ganancia ni % (null) y nadie los publica; el
+// resumen dice cuántos son. El 1 % de margen cubre las cantidades redondeadas de la web y los restos de un token.
+const KNOWN_COST_MARGIN = 1.01;
 export function computeCloses(items) {
   const open = new Map();
   const closes = [];
-  for (const t of [...items].sort((a, b) => a.at - b.at)) {
+  // La web da la más nueva primero y, en el mismo segundo, la venta delante de su compra: del revés quedan en orden.
+  for (const t of [...items].reverse().sort((a, b) => a.at - b.at)) {
     if (!t.mint || !Number.isFinite(t.sol)) continue;
-    const pos = open.get(t.mint) || { cost: 0, proceeds: 0, openAt: t.at };
+    const pos = open.get(t.mint) || { cost: 0, proceeds: 0, bought: 0, sold: 0, openAt: t.at };
     if (t.side === "buy") {
       if (!pos.cost && !pos.proceeds) pos.openAt = t.at;
       pos.cost += t.sol;
+      pos.bought += Number(t.tokens) || 0;
       open.set(t.mint, pos);
     } else if (t.side === "sell") {
       pos.proceeds += t.sol;
+      pos.sold += Number(t.tokens) || 0;
       if (Number(t.sellFrac) >= 1) {
-        if (pos.cost > 0) {
-          const profit = pos.proceeds - pos.cost;
-          closes.push({
-            mint: t.mint, sig: t.sig, venue: t.venue, cost: pos.cost, proceeds: pos.proceeds,
-            profit, pct: (profit / pos.cost) * 100, openAt: pos.openAt, closeAt: t.at
-          });
-        }
+        const known = pos.cost > 0 && pos.sold > 0 && pos.sold <= pos.bought * KNOWN_COST_MARGIN;
+        const profit = known ? pos.proceeds - pos.cost : null;
+        closes.push({
+          mint: t.mint, sig: t.sig, venue: t.venue, cost: pos.cost, proceeds: pos.proceeds,
+          profit, pct: known ? (profit / pos.cost) * 100 : null, openAt: pos.openAt, closeAt: t.at
+        });
         open.delete(t.mint);
       } else {
         open.set(t.mint, pos);
@@ -1196,7 +1202,7 @@ function buildPrompt(bot, cfg, item, target) {
   // por la IA: son la plantilla fija del terminal en vivo (writeTweet).
   if (item.topic === "promo") {
     return [
-      "Write ONE promotional tweet for StayLiquid, a live terminal for Solana memecoins where a trading bot's buys and sells appear on-chain in real time.",
+      "Write ONE promotional tweet for StayLiquid, a live terminal for Solana memecoins that shows the buys and sells of a wallet that StayLiquid follows.",
       "Rules:", ...SL_PROMPT_RULES,
       "- Make people curious to check the live terminal. Do not write the web address: it is added automatically.",
       ...common, "", "FACTS:", ...item.facts.map(f => `- ${f}`)

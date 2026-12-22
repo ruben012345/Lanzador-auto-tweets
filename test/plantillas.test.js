@@ -70,7 +70,7 @@ test("the terminal tweet shows wins and losses, says gross and gives the source"
   assert.match(t, /gross/i);
   assert.match(t, /network fees/i);
   assert.match(t, /source/i);
-  assert.match(t, /public trade history/i);
+  assert.match(t, /trade log/i);
   assert.match(t, /not investment advice/i);
   assert.match(t, /-21\.5%/);
   assert.doesNotMatch(t, /copy/i);
@@ -129,10 +129,9 @@ test("the promo facts no longer say StayLiquid never holds your funds, and say t
   }
 });
 
-test("the promo says «every trade, fully public», never wins and losses (Jorge, G1 12-dic)", () => {
+test("the promo never speaks of wins and losses (Jorge, G1 12-dic)", () => {
   const all = [...PROMO_ANGLES, ...promoFacts({ angle: "", recent: [] })].join("\n");
   assert.doesNotMatch(all, /wins and losses|losses included|not only the good ones/i);
-  assert.match(all, /every trade, fully public/);
 });
 
 test("no promo angle invites people to copy or cites profit figures", () => {

@@ -3,7 +3,7 @@
 Worker de Cloudflare (`void-autopilot`) con **dos bots de X** en el mismo panel, cada uno con su cuenta, su app de X (sus créditos), su plan, su presupuesto y su botón de marcha:
 
 - **📰 Noticiero VOID**: tuitea noticias del RSS de noticierovoid.com por temas.
-- **💧 StayLiquid**: tuitea el terminal en vivo del bot de stayliquid.tech (resumen de las operaciones cerradas, ganen o pierdan, del historial público `/api/copy/history`), noticias de memecoins y cripto de noticierovoid.com y promoción de la app. Sus tweets solo enlazan a stayliquid.tech, no nombran otras plataformas y pasan por los frenos de `src/frenos.js`.
+- **💧 StayLiquid**: tuitea el terminal en vivo de stayliquid.tech (resumen de las operaciones cerradas de la wallet que sigue la web, ganen o pierdan, del historial público `/api/copy/history`; las que no tienen un coste conocido no entran en las cifras y se dice cuántas son), noticias de memecoins y cripto de noticierovoid.com y promoción de la app. Sus tweets solo enlazan a stayliquid.tech, no nombran otras plataformas y pasan por los frenos de `src/frenos.js`.
 
 Panel: https://void-autopilot.tureganovictor79.workers.dev (contraseña = secreto `ADMIN_TOKEN`).
 

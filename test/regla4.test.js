@@ -93,9 +93,9 @@ for (const language of ["en", "es"]) {
       assert.deepEqual(tradeTweetProblems(text, { historyUrl: HISTORY }), []);
       assert.ok(xLength(text) <= 280, `${xLength(text)} characters`);
       assert.ok(text.includes(RISK_NOTICE[language]), "no risk notice");
-      assert.ok(text.includes(HISTORY_LINE[language]), "no full history line");
+      assert.ok(text.includes(HISTORY_LINE[language]), "no trade log line");
       assert.match(text, language === "es" ? /bruto/ : /gross/);
-      assert.match(text, /5xYzAb|9LoSsS/, "no transaction to check it against");
+      assert.match(text, /\b\d\d:\d\d UTC/, "no time to find it in the trade log");
       assert.match(text, c.pct > 0 ? /\+80[.,]0 ?%/ : /-30[.,]0 ?%/);
     });
   }
@@ -106,7 +106,7 @@ test("the trades templates do not call the followed wallet Â«the StayLiquid botÂ
   for (const language of ["en", "es"]) {
     for (const text of [tradeTweet(WIN, { language }), terminalTweet(s, { language })]) {
       assert.doesNotMatch(text, /\bbot\b/i, text);
-      assert.match(text, language === "es" ? /wallet que sigue StayLiquid/i : /wallet StayLiquid follows/i, text);
+      assert.match(text, language === "es" ? /wallet que seguimos/i : /wallet we follow/i, text);
     }
   }
 });
